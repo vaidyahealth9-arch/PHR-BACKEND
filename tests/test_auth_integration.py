@@ -202,3 +202,32 @@ async def test_login_password_flow(client, db_session):
     )
     assert invalid_resp.status_code == 401
 
+
+@pytest.mark.asyncio
+async def test_generate_access_code_flow(client, db_session):
+    phone = "9812345678"
+    await create_user(db_session, phone)
+
+    send_response = await client.post("/api/v1/auth/send-otp", json={"phone_number": phone})
+    assert send_response.status_code == 200
+
+    verify_response = await client.post(
+        "/api/v1/auth/verify-firebase-token",
+        json={"id_token": f"mock-firebase-token:{phone}"},
+    )
+    assert verify_response.status_code == 200
+
+    token_payload = verify_response.json()
+    access_token = token_payload["access_token"]
+
+    # Generate access code
+    resp = await client.post(
+        "/api/v1/auth/users/access-code/generate",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "code" in data
+    assert "expires_at" in data
+
+

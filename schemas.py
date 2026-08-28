@@ -447,3 +447,10 @@ class ShareLinkSummary(BaseModel):
     expires_at: str
     is_revoked: bool
     created_at: str
+
+
+from datetime import datetime
+
+class AccessCodeResponse(BaseModel):
+    code: str
+    expires_at: datetime

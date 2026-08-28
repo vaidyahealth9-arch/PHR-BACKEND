@@ -246,3 +246,14 @@ class ShareLink(Base):
 
     record = relationship("UploadedRecord")
     owner_user = relationship("PhrUser")
+
+
+class PhrAccessCode(Base):
+    __tablename__ = "phr_access_codes"
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(10), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("phr_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    is_used = Column(Boolean, default=False, nullable=False, index=True)
+
+    user = relationship("PhrUser")

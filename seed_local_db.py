@@ -33,14 +33,23 @@ async def seed_data() -> None:
                 date_of_birth=date(1993, 5, 12),
                 contact_phone=SEED_PHONE,
                 contact_email="ranju@example.com",
+                address_line1="123 Health Street, Indiranagar",
                 city="Bangalore",
                 state="Karnataka",
+                postal_code="560038",
                 country="India",
                 created_at=now,
                 updated_at=now,
             )
             db.add(user)
             await db.flush()
+        else:
+            user.address_line1 = "123 Health Street, Indiranagar"
+            user.city = "Bangalore"
+            user.state = "Karnataka"
+            user.postal_code = "560038"
+            user.country = "India"
+
 
         patient_result = await db.execute(select(models.Patient).where(models.Patient.contact_phone == SEED_PHONE))
         patient = patient_result.scalars().first()
@@ -270,13 +279,32 @@ if __name__ == "__main__":
                     user = models.PhrUser(
                         first_name="Test",
                         last_name=f"User {phone[-4:]}",
+                        gender="M",
+                        date_of_birth=date(1995, 8, 20),
                         contact_phone=phone,
+                        contact_email=f"test{phone[-4:]}@example.com",
+                        address_line1=f"456 Care Road, Koramangala",
+                        city="Bangalore",
+                        state="Karnataka",
+                        postal_code="560034",
+                        country="India",
                         created_at=now,
                         updated_at=now
                     )
                     db.add(user)
                     await db.flush()
                     print(f"Created user: {phone}")
+                else:
+
+                    user.gender = "M"
+                    user.date_of_birth = date(1995, 8, 20)
+                    user.contact_email = f"test{phone[-4:]}@example.com"
+                    user.address_line1 = f"456 Care Road, Koramangala"
+                    user.city = "Bangalore"
+                    user.state = "Karnataka"
+                    user.postal_code = "560034"
+                    user.country = "India"
+
 
                 # Create Primary Profile
                 profile_res = await db.execute(select(models.Profile).where(models.Profile.owner_user_id == user.id, models.Profile.is_primary == True))
