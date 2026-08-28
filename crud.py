@@ -898,3 +898,71 @@ async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: 
     await db.commit()
     await db.refresh(record)
     return record
+
+
+async def generate_access_code(db: Session, user_id: int) -> models.PhrAccessCode:
+    import random
+    import string
+    
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    expires_at = now + timedelta(minutes=5)
+    
+    chars = string.ascii_uppercase + string.digits
+    while True:
+        code = "".join(random.choice(chars) for _ in range(6))
+        existing_res = await db.execute(
+            select(models.PhrAccessCode).filter(
+                models.PhrAccessCode.code == code,
+                models.PhrAccessCode.expires_at > now,
+                models.PhrAccessCode.is_used == False
+            )
+        )
+        if not existing_res.scalars().first():
+            break
+            
+    db_code = models.PhrAccessCode(
+        code=code,
+        user_id=user_id,
+        expires_at=expires_at,
+        is_used=False
+    )
+    db.add(db_code)
+    await db.commit()
+    await db.refresh(db_code)
+    return db_code
+
+
+async def validate_and_use_access_code(db: Session, code: str, mobile: str) -> Optional[models.PhrUser]:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    upper_code = code.strip().upper()
+    
+    result = await db.execute(
+        select(models.PhrAccessCode).filter(
+            models.PhrAccessCode.code == upper_code,
+            models.PhrAccessCode.expires_at > now,
+            models.PhrAccessCode.is_used == False
+        ).options(selectinload(models.PhrAccessCode.user))
+    )
+    access_code = result.scalars().first()
+    if not access_code or not access_code.user:
+        return None
+        
+    # Validate the mobile number matches the user's phone number
+    def normalize_phone(val: str | None) -> str | None:
+        if not val:
+            return None
+        digits = "".join(ch for ch in str(val) if ch.isdigit())
+        if not digits:
+            return None
+        return digits[-10:] if len(digits) >= 10 else digits
+
+    expected_mobile = normalize_phone(mobile)
+    user_mobile = normalize_phone(access_code.user.contact_phone)
+    
+    if not expected_mobile or expected_mobile != user_mobile:
+        return None
+
+    access_code.is_used = True
+    await db.commit()
+    return access_code.user
+

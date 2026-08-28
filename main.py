@@ -781,6 +781,78 @@ async def update_current_user_profile(
     response_data.blood_group = primary_profile.blood_group
     return response_data
 
+
+@app.post("/api/v1/auth/users/access-code/generate", response_model=schemas.AccessCodeResponse)
+async def generate_user_access_code(
+    current_user: models.PhrUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Generate a temporary 5-minute single-use access code for profile pre-filling in LIMS."""
+    db_code = await crud.generate_access_code(db, user_id=current_user.id)
+    return schemas.AccessCodeResponse(
+        code=db_code.code,
+        expires_at=db_code.expires_at.replace(tzinfo=timezone.utc)
+    )
+
+
+
+
+
+@app.get("/api/v1/auth/users/by-access-code/{code}", response_model=schemas.UserProfile)
+async def get_user_by_access_code(
+    request: Request,
+    code: str,
+    mobile: str = Query(..., description="Mobile number associated with the access code"),
+    db: Session = Depends(get_db),
+):
+    """Internal endpoint for LIMS to fetch user profile details using a validated access code."""
+    # Authorize internal service account request
+    _authorize_internal_request(request)
+
+    db_user = await crud.validate_and_use_access_code(db, code=code, mobile=mobile)
+    if not db_user:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "INVALID_OR_EXPIRED_CODE", "message": "Access code is invalid, expired, or already used for this mobile number."},
+        )
+
+
+    # Calculate full name
+    full_name = db_user.first_name or ""
+    if db_user.middle_name:
+        full_name = f"{full_name} {db_user.middle_name}".strip()
+    if db_user.last_name:
+        full_name = f"{full_name} {db_user.last_name}".strip()
+    if not full_name:
+        full_name = "User"
+
+    # Calculate age
+    age = None
+    if db_user.date_of_birth:
+        today = datetime.now().date()
+        age = today.year - db_user.date_of_birth.year
+        if (today.month, today.day) < (db_user.date_of_birth.month, db_user.date_of_birth.day):
+            age -= 1
+
+    return schemas.UserProfile(
+        id=db_user.id,
+        first_name=db_user.first_name,
+        last_name=db_user.last_name,
+        middle_name=db_user.middle_name,
+        gender=db_user.gender,
+        date_of_birth=db_user.date_of_birth,
+        contact_phone=db_user.contact_phone,
+        contact_email=db_user.contact_email,
+        address_line1=db_user.address_line1,
+        address_line2=db_user.address_line2,
+        city=db_user.city,
+        state=db_user.state,
+        postal_code=db_user.postal_code,
+        country=db_user.country,
+        full_name=full_name,
+        age=age,
+    )
+
 @app.get("/api/v1/auth/users/by-phone/{phone_number}", response_model=schemas.UserProfile)
 async def get_user_by_phone_number(
     request: Request,
