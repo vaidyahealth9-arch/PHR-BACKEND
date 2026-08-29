@@ -144,6 +144,14 @@ record_storage = build_record_storage()
 app = FastAPI(title="PHR Backend API", version="1.0")
 APP_STARTED_AT = datetime.now(timezone.utc)
 
+
+@app.on_event("startup")
+async def startup_event():
+    # Automatically create database tables if they do not exist
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+
+
 # CORS Configuration - Allow frontend to make requests
 app.add_middleware(
     CORSMiddleware,
