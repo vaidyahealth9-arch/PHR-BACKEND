@@ -1,18 +1,24 @@
-name: Verify
+name: Verify PHR Backend
 
 on:
   push:
+    branches: [ "main", "develop" ]
   pull_request:
+    branches: [ "main", "develop" ]
 
 jobs:
   verify:
+    name: Backend Lint, Compile & Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
@@ -20,5 +26,9 @@ jobs:
           pip install -r requirements.txt
           pip install pytest pytest-asyncio
 
+      - name: Syntax and Bytecode Compilation Check
+        run: |
+          python -c "import compileall; res = compileall.compile_dir('.', force=True, quiet=1); import sys; sys.exit(0 if res else 1)"
+
       - name: Run backend tests
-        run: pytest tests -q
+        run: pytest tests -v
