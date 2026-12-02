@@ -116,30 +116,21 @@ jobs:
           echo "IMAGE_DEPLOY=${IMAGE_BASE}:${GIT_SHA}" >> $GITHUB_ENV
 
       - name: Deploy to Cloud Run
-        uses: google-github-actions/deploy-cloudrun@v2
-        with:
-          service: ${{ env.SERVICE_NAME }}
-          region: ${{ env.REGION }}
-          image: ${{ env.IMAGE_DEPLOY }}
-          flags: '--allow-unauthenticated --service-account=${{ env.RUNTIME_SA }} --port=8000 --memory=${{ env.MEMORY }} --cpu=1 --min-instances=${{ env.MIN_INSTANCES }} --max-instances=${{ env.MAX_INSTANCES }} --concurrency=40 --timeout=300 --add-cloudsql-instances=${{ env.DB_INSTANCE }}'
-          env_vars: |-
-            ENVIRONMENT=production
-            POSTGRES_DB=phr
-            POSTGRES_HOST=/cloudsql/${{ env.DB_INSTANCE }}
-            POSTGRES_USER=postgres
-            SQL_ECHO=false
-            CORS_ALLOW_ORIGINS=${{ env.CORS_ORIGINS }}
-            APP_URL=${{ env.APP_URL }}
-            RECORD_STORAGE_BACKEND=gcs
-            GCS_BUCKET_NAME=${{ env.BUCKET_NAME }}
-            GCS_UPLOAD_PREFIX=uploads
-            LIMS_BASE_URL=${{ env.LIMS_URL }}
-            INTERNAL_AUTH_MODE=oidc
-            INTERNAL_ALLOWED_SERVICE_ACCOUNTS=${{ env.ALLOWED_SAS }}
-            LIMS_SERVICE_URL_CLOUD=${{ env.LIMS_URL }}
-            PHR_SERVICE_URL_CLOUD=${{ env.PHR_URL }}
-            FIREBASE_SERVICE_ACCOUNT_KEY=/secrets/firebase-key.json
-          secrets: |-
-            POSTGRES_PASSWORD=${{ env.DB_SECRET }}:latest
-            SECRET_KEY=${{ env.APP_SECRET }}:latest
-            /secrets/firebase-key.json=${{ env.FIREBASE_SA_SECRET }}:latest
+        run: |
+          gcloud run deploy ${{ env.SERVICE_NAME }} \
+            --image=${{ env.IMAGE_DEPLOY }} \
+            --region=${{ env.REGION }} \
+            --project=${{ env.PROJECT_ID }} \
+            --platform=managed \
+            --allow-unauthenticated \
+            --service-account=${{ env.RUNTIME_SA }} \
+            --port=8000 \
+            --memory=${{ env.MEMORY }} \
+            --cpu=1 \
+            --min-instances=${{ env.MIN_INSTANCES }} \
+            --max-instances=${{ env.MAX_INSTANCES }} \
+            --concurrency=40 \
+            --timeout=300 \
+            --add-cloudsql-instances=${{ env.DB_INSTANCE }} \
+            --set-env-vars="^;^ENVIRONMENT=production;POSTGRES_DB=phr;POSTGRES_HOST=/cloudsql/${{ env.DB_INSTANCE }};POSTGRES_USER=postgres;SQL_ECHO=false;CORS_ALLOW_ORIGINS=${{ env.CORS_ORIGINS }};APP_URL=${{ env.APP_URL }};RECORD_STORAGE_BACKEND=gcs;GCS_BUCKET_NAME=${{ env.BUCKET_NAME }};GCS_UPLOAD_PREFIX=uploads;LIMS_BASE_URL=${{ env.LIMS_URL }};INTERNAL_AUTH_MODE=oidc;INTERNAL_ALLOWED_SERVICE_ACCOUNTS=${{ env.ALLOWED_SAS }};LIMS_SERVICE_URL_CLOUD=${{ env.LIMS_URL }};PHR_SERVICE_URL_CLOUD=${{ env.PHR_URL }};FIREBASE_SERVICE_ACCOUNT_KEY=/secrets/firebase-key.json" \
+            --set-secrets="POSTGRES_PASSWORD=${{ env.DB_SECRET }}:latest,SECRET_KEY=${{ env.APP_SECRET }}:latest,/secrets/firebase-key.json=${{ env.FIREBASE_SA_SECRET }}:latest"
