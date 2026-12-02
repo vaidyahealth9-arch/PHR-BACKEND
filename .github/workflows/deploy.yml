@@ -65,6 +65,7 @@ jobs:
             echo "RUNTIME_SA=sa-phr-backend-prod@vaidya-phr.iam.gserviceaccount.com" >> $GITHUB_ENV
             echo "DB_SECRET=phr-db-password-prod" >> $GITHUB_ENV
             echo "APP_SECRET=phr-secret-key-prod" >> $GITHUB_ENV
+            echo "FIREBASE_SA_SECRET=phr-firebase-sa-prod" >> $GITHUB_ENV
             echo "CORS_ORIGINS=https://phr.vaidyahealth.com,https://one.vaidyahealth.com,https://vaidya-phr-prod.web.app" >> $GITHUB_ENV
             echo "APP_URL=https://phr.vaidyahealth.com" >> $GITHUB_ENV
             echo "LIMS_URL=https://api.lims.vaidyahealth.com" >> $GITHUB_ENV
@@ -80,6 +81,7 @@ jobs:
             echo "RUNTIME_SA=sa-phr-backend-dev@vaidya-phr.iam.gserviceaccount.com" >> $GITHUB_ENV
             echo "DB_SECRET=phr-db-password-dev" >> $GITHUB_ENV
             echo "APP_SECRET=phr-secret-key-dev" >> $GITHUB_ENV
+            echo "FIREBASE_SA_SECRET=phr-firebase-sa-dev" >> $GITHUB_ENV
             echo "CORS_ORIGINS=https://dev.phr.vaidyahealth.com,https://dev.one.vaidyahealth.com,https://vaidya-phr-dev.web.app" >> $GITHUB_ENV
             echo "APP_URL=https://dev.phr.vaidyahealth.com" >> $GITHUB_ENV
             echo "LIMS_URL=https://dev-api.lims.vaidyahealth.com" >> $GITHUB_ENV
@@ -136,6 +138,8 @@ jobs:
             INTERNAL_ALLOWED_SERVICE_ACCOUNTS=${{ env.ALLOWED_SAS }}
             LIMS_SERVICE_URL_CLOUD=${{ env.LIMS_URL }}
             PHR_SERVICE_URL_CLOUD=${{ env.PHR_URL }}
+            FIREBASE_SERVICE_ACCOUNT_KEY=/secrets/firebase-key.json
           secrets: |-
             POSTGRES_PASSWORD=${{ env.DB_SECRET }}:latest
             SECRET_KEY=${{ env.APP_SECRET }}:latest
+            /secrets/firebase-key.json=${{ env.FIREBASE_SA_SECRET }}:latest
