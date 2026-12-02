@@ -12,3 +12,9 @@ __pycache__/
 uploads/
 **/uploads/
 phr.db
+*.db
+.env
+.env.local
+.env.*.local
+firebase-key.json
+report.html
