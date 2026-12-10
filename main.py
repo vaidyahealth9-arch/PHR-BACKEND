@@ -48,14 +48,17 @@ def _normalize_mobile(value: str | None) -> str | None:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
+def _is_production() -> bool:
+    return os.getenv("ENVIRONMENT", "development").strip().lower() in {"prod", "production"}
+
+
 def _is_internal_cloud_auth_enabled() -> bool:
     auth_mode = os.getenv("INTERNAL_AUTH_MODE", "auto").strip().lower()
-    environment = os.getenv("ENVIRONMENT", "development").strip().lower()
     if auth_mode == "oidc":
         return True
     if auth_mode == "local":
         return False
-    return environment in {"prod", "production"}
+    return _is_production()
 
 
 def _get_allowed_internal_service_accounts() -> set[str]:
@@ -437,6 +440,14 @@ async def login_password(request: schemas.PasswordLoginRequest, db: Session = De
 
 @app.post("/api/v1/auth/send-otp", response_model=schemas.SendOTPRequest)
 async def send_otp(request: schemas.SendOTPRequest, db: Session = Depends(get_db)):
+    if _is_production():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "OTP_ENDPOINT_DISABLED",
+                "message": "Direct OTP endpoints are disabled in production. Use Firebase Phone Auth.",
+            },
+        )
     db_user = await crud.get_user_by_phone(db, phone_number=request.phone_number)
     if not db_user:
         raise HTTPException(
@@ -546,6 +557,14 @@ async def verify_firebase_token(request: schemas.VerifyFirebaseTokenRequest, db:
 
 @app.post("/api/v1/auth/verify-otp", response_model=schemas.Token)
 async def verify_otp(request: schemas.VerifyOTPRequest, db: Session = Depends(get_db)):
+    if _is_production():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "OTP_ENDPOINT_DISABLED",
+                "message": "Direct OTP endpoints are disabled in production. Use Firebase Phone Auth.",
+            },
+        )
     normalized_phone = _normalize_mobile(request.phone_number)
     if not normalized_phone:
         raise HTTPException(

@@ -231,3 +231,26 @@ async def test_generate_access_code_flow(client, db_session):
     assert "expires_at" in data
 
 
+@pytest.mark.asyncio
+async def test_direct_otp_endpoints_disabled_in_production(client, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+
+    send_resp = await client.post("/api/v1/auth/send-otp", json={"phone_number": "9800122899"})
+    assert send_resp.status_code == 403
+    assert send_resp.json()["error"]["code"] == "OTP_ENDPOINT_DISABLED"
+
+    verify_resp = await client.post(
+        "/api/v1/auth/verify-otp",
+        json={"phone_number": "9800122899", "otp": "123456"},
+    )
+    assert verify_resp.status_code == 403
+    assert verify_resp.json()["error"]["code"] == "OTP_ENDPOINT_DISABLED"
+
+    mock_fb_resp = await client.post(
+        "/api/v1/auth/verify-firebase-token",
+        json={"id_token": "mock-firebase-token:9800122899"},
+    )
+    assert mock_fb_resp.status_code == 400
+    assert mock_fb_resp.json()["error"]["code"] == "INVALID_FIREBASE_TOKEN"
+
+
