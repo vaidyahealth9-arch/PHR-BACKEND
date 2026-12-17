@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from datetime import date
+import io
+import logging
 from pathlib import Path
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def infer_record_type(filename: str, declared: str | None = None) -> str:
@@ -80,6 +84,12 @@ def infer_tags_from_text(title: str | None, filename: str, raw_text: str) -> lis
     return list(dict.fromkeys(mapped)) or infer_tags(title, filename)
 
 
+_MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
 def infer_issued_date(raw: str | None) -> date | None:
     if not raw:
         return None
@@ -94,6 +104,16 @@ def infer_issued_date(raw: str | None) -> date | None:
                     day, month, year = value.split("/")
                     return date(int(year), int(month), int(day))
                 return date.fromisoformat(value)
+            except ValueError:
+                return None
+
+    named_match = re.search(r"\b([0-3]?\d)\s+([A-Za-z]{3,9})\s+(\d{4})\b", raw)
+    if named_match:
+        day_s, mon_s, year_s = named_match.groups()
+        month_num = _MONTH_MAP.get(mon_s[:3].lower())
+        if month_num:
+            try:
+                return date(int(year_s), month_num, int(day_s))
             except ValueError:
                 return None
 
@@ -124,103 +144,483 @@ def infer_issued_date_from_text(raw_text: str | None) -> date | None:
 def infer_source_facility(raw_text: str | None) -> str | None:
     if not raw_text:
         return None
-    patterns = [
-        r"(?:hospital|lab|laboratory|diagnostics?)\s*[:\-]?\s*([A-Za-z0-9 .,&()-]{4,80})",
-        r"^([A-Za-z0-9 .,&()-]{4,80}(?:hospital|lab|laboratory|diagnostics?))$",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, raw_text, flags=re.IGNORECASE | re.MULTILINE)
-        if match:
-            value = match.group(1).strip(" :-")
-            if value:
-                return value
+    # Clean phone/separator suffixes on facility lines (e.g. "DRLOGY PATHOLOGY LAB \ 0123456789")
+    for line in raw_text.splitlines()[:15]:
+        cleaned_line = re.split(r"\s*[\\|]\s*|\s{2,}\d", line.strip())[0].strip(" :-")
+        if not cleaned_line or len(cleaned_line) < 4:
+            continue
+        if re.search(
+            r"(?:pathology\s+lab|hospital|laboratory|diagnostics?|diagnostic\s+cent(?:er|re)|medical\s+cent(?:er|re)|clinic)\b",
+            cleaned_line,
+            flags=re.IGNORECASE,
+        ) and not re.search(r"^(?:diagnostic\s+report|lab\s+report)$", cleaned_line, flags=re.IGNORECASE):
+            if len(cleaned_line) <= 80:
+                return cleaned_line
+
+    label_pattern = re.compile(
+        r"(?:hospital|lab|laboratory|diagnostics?)\s*[:\-]\s*([A-Za-z0-9 .,&()-]{4,80})",
+        re.IGNORECASE,
+    )
+    match = label_pattern.search(raw_text)
+    if match:
+        value = match.group(1).strip(" :-")
+        if value and value.lower() not in {"report", "summary", "result", "results"}:
+            return value
     return None
 
 
 def infer_source_doctor(raw_text: str | None) -> str | None:
     if not raw_text:
         return None
-    pattern = r"(?:dr\.?|doctor)\s*[:\-]?\s*([A-Za-z .'-]{3,60})"
-    match = re.search(pattern, raw_text, flags=re.IGNORECASE)
+    pattern = r"\bDr\.?\s+([A-Z][A-Za-z .'-]{2,50})"
+    match = re.search(pattern, raw_text)
     if not match:
         return None
-    return match.group(1).strip()
+    candidate = re.split(
+        r"\s{2,}|\n|\b(?:Reported|Collected|Registered|Received|Sample|MBBS|MD|DM)\b",
+        match.group(1).strip(),
+        flags=re.IGNORECASE,
+    )[0].strip(" .:-(")
+    if not candidate or any(tok in candidate.lower() for tok in ("sample type", "report date", "collection date")):
+        return None
+    return f"Dr. {candidate}"
 
 
-def _extract_pdf_text(file_path: Path) -> tuple[str, str]:
-    # Preferred: pdfplumber
+def _extract_pdf_tables_and_text(file_bytes: bytes) -> tuple[str, list[list[list[str | None]]], str]:
     try:
         import pdfplumber  # type: ignore
 
         chunks: list[str] = []
-        with pdfplumber.open(str(file_path)) as pdf:
+        tables: list[list[list[str | None]]] = []
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
             for page in pdf.pages:
-                text = page.extract_text() or ""
+                text = page.extract_text(layout=True) or page.extract_text() or ""
                 if text.strip():
                     chunks.append(text)
-        if chunks:
-            return "\n".join(chunks), "pdfplumber"
-    except Exception:
-        pass
+                for table in page.extract_tables() or []:
+                    if table:
+                        tables.append(table)
+        if chunks or tables:
+            return "\n".join(chunks), tables, "pdfplumber"
+    except Exception as exc:
+        logger.warning("pdfplumber extraction failed: %s", exc)
 
-    # Fallback: pypdf
     try:
         from pypdf import PdfReader  # type: ignore
 
-        reader = PdfReader(str(file_path))
+        reader = PdfReader(io.BytesIO(file_bytes))
         chunks = []
         for page in reader.pages:
             text = page.extract_text() or ""
             if text.strip():
                 chunks.append(text)
         if chunks:
-            return "\n".join(chunks), "pypdf"
-    except Exception:
-        pass
+            return "\n".join(chunks), [], "pypdf"
+    except Exception as exc:
+        logger.warning("pypdf extraction failed: %s", exc)
 
-    return "", "none"
+    # Scanned/image-only PDF fallback using pypdfium2 + pytesseract
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+        import pytesseract  # type: ignore
+        from PIL import ImageOps  # type: ignore
+
+        pdf_doc = pdfium.PdfDocument(file_bytes)
+        chunks = []
+        max_pages = min(len(pdf_doc), 10)
+        for idx in range(max_pages):
+            page = pdf_doc[idx]
+            pil_image = page.render(scale=2.0).to_pil()
+            processed = ImageOps.autocontrast(pil_image.convert("L"))
+            text = pytesseract.image_to_string(processed) or ""
+            if text.strip():
+                chunks.append(text)
+        if chunks:
+            return "\n".join(chunks), [], "pypdfium2_pytesseract"
+    except Exception as exc:
+        logger.warning("Scanned PDF OCR failed: %s", exc)
+
+    return "", [], "none"
 
 
-def _extract_image_text(file_path: Path) -> tuple[str, str]:
+def _extract_pdf_text_bytes(file_bytes: bytes) -> tuple[str, str]:
+    text, _, engine = _extract_pdf_tables_and_text(file_bytes)
+    return text, engine
+
+
+def _preprocess_image_for_ocr(image: Any) -> Any:
+    from PIL import Image, ImageOps  # type: ignore
+
+    img = ImageOps.exif_transpose(image).convert("L")
+    width, height = img.size
+    if min(width, height) < 1000 and min(width, height) > 0:
+        scale = 2 if min(width, height) >= 500 else 3
+        img = img.resize((width * scale, height * scale), Image.Resampling.LANCZOS)
+    return ImageOps.autocontrast(img)
+
+
+def _extract_image_text_bytes(file_bytes: bytes) -> tuple[str, str]:
     try:
         from PIL import Image  # type: ignore
         import pytesseract  # type: ignore
 
-        image = Image.open(str(file_path))
-        text = pytesseract.image_to_string(image) or ""
+        image = Image.open(io.BytesIO(file_bytes))
+        processed = _preprocess_image_for_ocr(image)
+        text = pytesseract.image_to_string(processed) or ""
         if text.strip():
             return text, "pytesseract"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Tesseract image OCR failed: %s", exc)
     return "", "none"
 
 
-def extract_text_from_document(file_path: str, mime_type: str | None = None) -> tuple[str, str]:
-    path = Path(file_path)
-    if not path.exists() or not path.is_file():
-        return "", "none"
+def extract_text_from_document(
+    file_path: str = "",
+    mime_type: str | None = None,
+    file_bytes: bytes | None = None,
+) -> tuple[str, str]:
+    data = file_bytes
+    suffix = Path(file_path).suffix.lower() if file_path else ""
+    if data is None:
+        path = Path(file_path)
+        if not path.exists() or not path.is_file():
+            return "", "none"
+        data = path.read_bytes()
 
     normalized_mime = (mime_type or "").lower()
-    suffix = path.suffix.lower()
-
     if normalized_mime == "application/pdf" or suffix == ".pdf":
-        return _extract_pdf_text(path)
+        return _extract_pdf_text_bytes(data)
 
     if normalized_mime.startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".webp"}:
-        return _extract_image_text(path)
+        return _extract_image_text_bytes(data)
 
     return "", "none"
+
+
+def _compute_status_from_range(numeric_value: float | None, ref_range: str | None) -> str:
+    if numeric_value is None or not ref_range:
+        return "normal"
+    match = re.search(r"(-?\d+(?:\.\d+)?)\s*[-–to]+\s*(-?\d+(?:\.\d+)?)", ref_range, re.IGNORECASE)
+    if not match:
+        return "normal"
+    try:
+        low = float(match.group(1))
+        high = float(match.group(2))
+        if numeric_value < low:
+            return "low"
+        if numeric_value > high:
+            return "high"
+        return "normal"
+    except ValueError:
+        return "normal"
+
+
+_SKIP_ANALYTE_PREFIXES = (
+    "page ",
+    "date",
+    "phone",
+    "mobile",
+    "age",
+    "sex",
+    "gender",
+    "bill",
+    "order",
+    "reg",
+    "id ",
+    "pid",
+    "patient",
+    "referred",
+    "sample",
+    "collected",
+    "registered",
+    "reported",
+    "received",
+    "test name",
+    "parameter",
+    "investigation",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mr.",
+    "mrs.",
+    "ms.",
+    "me.",
+    "dr.",
+)
+
+_STATUS_FLAGS = {"normal", "low", "high", "h", "l", "n", "borderline"}
+
+
+def _build_analyte_row(
+    name: str,
+    val_str: str,
+    unit: str | None,
+    ref_range: str | None,
+    explicit_flag: str | None = None,
+    test_name: str | None = None,
+) -> dict[str, Any]:
+    try:
+        numeric_val: float | None = float(val_str)
+    except ValueError:
+        numeric_val = None
+
+    flag_lower = (explicit_flag or "").strip().lower()
+    if flag_lower in {"h", "high"}:
+        status = "high"
+    elif flag_lower in {"l", "low"}:
+        status = "low"
+    elif flag_lower in {"n", "normal"}:
+        status = "normal"
+    else:
+        status = _compute_status_from_range(numeric_val, ref_range)
+
+    return {
+        "analyte_name": name,
+        "test_name": test_name,
+        "value": val_str,
+        "numeric_value": numeric_val,
+        "unit": unit,
+        "reference_range": ref_range,
+        "status": status,
+    }
+
+
+def extract_analytes_from_tables(tables: list[list[list[str | None]]]) -> list[dict[str, Any]]:
+    """Parse structured lab analyte rows from pdfplumber-extracted tables."""
+    if not tables:
+        return []
+
+    analytes: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    num_re = re.compile(r"^(-?\d+(?:\.\d+)?)$")
+    ref_re = re.compile(r"-?\d+(?:\.\d+)?\s*[-–to]+\s*-?\d+(?:\.\d+)?", re.IGNORECASE)
+
+    for table in tables:
+        col_map: dict[str, int] = {}
+        for row in table:
+            cells = [re.sub(r"\s+", " ", (c or "")).strip() for c in row]
+            if not any(cells):
+                continue
+
+            lower_cells = [c.lower() for c in cells]
+            if any(any(k in c for k in ("test", "parameter", "analyte", "investigation")) for c in lower_cells) and any(
+                any(k in c for k in ("result", "value", "observed")) for c in lower_cells
+            ):
+                col_map = {}
+                for idx, c in enumerate(lower_cells):
+                    if any(k in c for k in ("test", "parameter", "analyte", "investigation")) and "name" not in col_map:
+                        col_map["name"] = idx
+                    elif any(k in c for k in ("result", "value", "observed")) and "value" not in col_map:
+                        col_map["value"] = idx
+                    elif "unit" in c and "unit" not in col_map:
+                        col_map["unit"] = idx
+                    elif any(k in c for k in ("ref", "range", "interval", "normal")) and "ref" not in col_map:
+                        col_map["ref"] = idx
+                    elif any(k in c for k in ("flag", "status", "remark")) and "status" not in col_map:
+                        col_map["status"] = idx
+                continue
+
+            if "name" in col_map and "value" in col_map:
+                name = cells[col_map["name"]] if col_map["name"] < len(cells) else ""
+                val_cell = cells[col_map["value"]] if col_map["value"] < len(cells) else ""
+                unit = (cells[col_map["unit"]] if "unit" in col_map and col_map["unit"] < len(cells) else "") or None
+                ref_range = (cells[col_map["ref"]] if "ref" in col_map and col_map["ref"] < len(cells) else "") or None
+                flag = (cells[col_map["status"]] if "status" in col_map and col_map["status"] < len(cells) else "") or None
+            else:
+                non_empty = [c for c in cells if c]
+                if len(non_empty) < 2:
+                    continue
+                name = non_empty[0]
+                val_cell = non_empty[1]
+                unit = None
+                ref_range = None
+                flag = None
+                for extra in non_empty[2:]:
+                    if extra.lower() in _STATUS_FLAGS and not flag:
+                        flag = extra
+                    elif ref_re.search(extra) and not ref_range:
+                        ref_range = extra
+                    elif not unit:
+                        unit = extra
+
+            if not name or len(name) < 2 or name.lower().startswith(_SKIP_ANALYTE_PREFIXES):
+                continue
+            val_match = num_re.match(val_cell.split()[0]) if val_cell else None
+            if not val_match:
+                continue
+            val_str = val_match.group(1)
+
+            key = name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            analytes.append(_build_analyte_row(name, val_str, unit, ref_range, flag))
+            if len(analytes) >= 50:
+                return analytes
+
+    return analytes
+
+
+_NON_ANALYTE_WORDS = (
+    "demo-",
+    "sr-",
+    "generated",
+    "normal:",
+    "pre-diabetic",
+    "diabetic",
+    "verified diagnostic",
+    "diagnostic report",
+    "sample type",
+    "collection date",
+    "report date",
+    "referring doctor",
+    "patient name",
+    "patient id",
+)
+
+_MONTH_TOKENS = set(_MONTH_MAP.keys()) | {
+    "january", "february", "march", "april", "june", "july",
+    "august", "september", "october", "november", "december",
+}
+
+
+def _preprocess_wrapped_lines(raw_text: str) -> list[str]:
+    """Join wrapped analyte names (name on one line, indented numeric result on the next)."""
+    raw_lines = raw_text.splitlines()
+    merged: list[str] = []
+    idx = 0
+    while idx < len(raw_lines):
+        cur = raw_lines[idx]
+        cur_stripped = cur.strip()
+        if (
+            cur_stripped
+            and idx + 1 < len(raw_lines)
+            and not re.search(r"\d", cur_stripped)
+            and not cur_stripped.lower().startswith(_SKIP_ANALYTE_PREFIXES)
+            and not any(w in cur_stripped.lower() for w in _NON_ANALYTE_WORDS)
+            and re.match(r"^\s{4,}-?\d+(?:\.\d+)?", raw_lines[idx + 1])
+        ):
+            merged.append(f"{cur_stripped}  {raw_lines[idx + 1].strip()}")
+            idx += 2
+            continue
+        merged.append(cur)
+        idx += 1
+    return merged
+
+
+_NON_ANALYTE_UNITS = {
+    "am", "pm", "or.", "ref.", "years", "yrs", "year", "months", "month", "days", "day",
+}
+
+_KNOWN_SHORT_ANALYTES = {"hb", "mch", "mcv", "rdw", "tsh", "esr", "wbc", "rbc", "pcv", "alt", "ast", "alp", "bun", "crp"}
+
+
+def extract_analytes_from_text(raw_text: str) -> list[dict[str, Any]]:
+    """Parse structured lab analyte rows from OCR text using printed values and reference ranges."""
+    if not raw_text:
+        return []
+
+    analytes: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    # Supports both:
+    #   Name  Value  [Flag]  Unit     [Flag]  [RefRange]
+    #   Name  Value  [Flag]  RefRange [Unit]
+    ref_group = r"(?:Ref\.?\s*[:\-]?\s*)?(\(?\s*(?:-?\d+(?:\.\d+)?\s*[-–]\s*-?\d+(?:\.\d+)?|[<>]=?\s*-?\d+(?:\.\d+)?)\s*\)?)"
+    unit_group = r"([a-zA-Z%/\u00b5\u03bc][a-zA-Z0-9^*/%.\u00b5\u03bc-]{0,18})"
+    line_pattern = re.compile(
+        rf"^\s*([A-Za-z][A-Za-z0-9 ()/%.,\u2013-]{{1,50}}?)\s*(?:[:|]\s*|\s+)(-?\d+(?:\.\d+)?)(?:\s*\*)?"
+        rf"(?:\s+(High|Low|Normal|H|L)\b)?"
+        rf"(?:\s+(?:{ref_group}\s+{unit_group}?|{unit_group}\s*(?:(High|Low|Normal|H|L)\b)?\s*(?:{ref_group})?))?",
+        re.IGNORECASE,
+    )
+
+    current_test: str | None = None
+    header_re = re.compile(r"^(?:\[[A-Z0-9 &/,-]+\]\s*)?([A-Z][A-Z0-9 ()/,&–-]{3,70})$")
+
+    for line in _preprocess_wrapped_lines(raw_text):
+        stripped = line.strip()
+        lowered = stripped.lower()
+        if len(stripped) < 5 or lowered.startswith(_SKIP_ANALYTE_PREFIXES) or any(w in lowered for w in _NON_ANALYTE_WORDS):
+            continue
+        if not re.search(r"\d", stripped) and not any(tok in lowered for tok in ("analyte", "result", "value", "unit", "reference", "method")):
+            hdr_match = header_re.match(stripped)
+            if hdr_match and len(stripped.split()) >= 2 and len(hdr_match.group(1).strip()) >= 8:
+                current_test = hdr_match.group(1).strip(" :-[]")
+                continue
+        normalized_line = re.sub(r"\s*\|\s*", "  ", stripped)
+        match = line_pattern.match(normalized_line)
+        if not match:
+            continue
+        name = match.group(1).strip(" :-|.")
+        val_str = match.group(2).strip()
+        flag_1 = match.group(3)
+        ref_before_unit = match.group(4)
+        unit_after_ref = match.group(5)
+        unit_before_ref = match.group(6)
+        flag_2 = match.group(7)
+        ref_after_unit = match.group(8)
+
+        unit = (unit_after_ref or unit_before_ref or "").strip() or None
+        ref_range = (ref_before_unit or ref_after_unit or "").strip("() ") or None
+        flag = flag_1 or flag_2
+
+        if unit and (unit.lower() in _MONTH_TOKENS or unit.lower() in _NON_ANALYTE_UNITS):
+            continue
+        if unit and unit.lower() in _STATUS_FLAGS:
+            flag = flag or unit
+            unit = None
+
+        key = name.lower()
+        if (
+            key in seen_names
+            or (len(name) < 4 and key not in _KNOWN_SHORT_ANALYTES and not any(c.isupper() for c in name))
+            or len(name) < 2
+            or key in {"normal", "generated", "page", "report"}
+            or key.startswith(_SKIP_ANALYTE_PREFIXES)
+            or any(w in key for w in _NON_ANALYTE_WORDS)
+        ):
+            continue
+        seen_names.add(key)
+
+        analytes.append(_build_analyte_row(name, val_str, unit, ref_range, flag, test_name=current_test))
+        if len(analytes) >= 50:
+            break
+
+    return analytes
 
 
 def build_ocr_artifacts(
     *,
-    file_path: str,
+    file_path: str = "",
     mime_type: str | None,
     filename: str,
     title: str | None,
     declared_record_type: str | None,
+    file_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    raw_text, engine = extract_text_from_document(file_path=file_path, mime_type=mime_type)
+    data = file_bytes
+    if data is None and file_path:
+        p = Path(file_path)
+        if p.exists() and p.is_file():
+            data = p.read_bytes()
+
+    tables: list[list[list[str | None]]] = []
+    suffix = Path(filename or file_path).suffix.lower()
+    normalized_mime = (mime_type or "").lower()
+    if data is not None and (normalized_mime == "application/pdf" or suffix == ".pdf"):
+        raw_text, tables, engine = _extract_pdf_tables_and_text(data)
+    else:
+        raw_text, engine = extract_text_from_document(file_path=file_path, mime_type=mime_type, file_bytes=data)
+
+    table_analytes = extract_analytes_from_tables(tables)
+    text_analytes = extract_analytes_from_text(raw_text)
+    seen = {a["analyte_name"].lower() for a in table_analytes}
+    analytes = table_analytes + [a for a in text_analytes if a["analyte_name"].lower() not in seen]
+    analytes = analytes[:50]
 
     extracted_record_type = infer_record_type_from_text(raw_text, filename, declared=declared_record_type)
     extracted_title = title or filename
@@ -245,6 +645,7 @@ def build_ocr_artifacts(
         "extracted_source_facility": extracted_source_facility,
         "extracted_source_doctor": extracted_source_doctor,
         "extracted_tags": extracted_tags,
+        "analytes": analytes,
         "confidence": confidence,
         "raw_text": raw_text,
         "engine": engine,

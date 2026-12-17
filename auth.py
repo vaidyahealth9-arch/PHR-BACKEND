@@ -9,8 +9,8 @@ load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-change-me-secret-key")
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 
-if ENVIRONMENT == "production" and SECRET_KEY == "dev-only-change-me-secret-key":
-    raise RuntimeError("SECRET_KEY must be explicitly set in production")
+if ENVIRONMENT not in {"development", "dev", "testing", "test"} and SECRET_KEY == "dev-only-change-me-secret-key":
+    raise RuntimeError("SECRET_KEY must be explicitly set in non-development environments")
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))

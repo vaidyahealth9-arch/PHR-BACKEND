@@ -35,7 +35,7 @@ async def test_upload_extract_and_confirm_ocr_flow(client, db_session):
     profile_id = profiles_response.json()[0]["id"]
 
     files = {
-        "file": ("cbc-report.pdf", io.BytesIO(b"fake-pdf-content"), "application/pdf"),
+        "file": ("cbc-report.pdf", io.BytesIO(b"%PDF-1.4\nfake-pdf-content"), "application/pdf"),
     }
     data = {
         "profile_id": str(profile_id),
@@ -92,7 +92,7 @@ async def test_uploaded_record_is_visible_in_profile_records_list(client, db_ses
     profile_id = profiles_response.json()[0]["id"]
 
     files = {
-        "file": ("uploaded-visible.pdf", io.BytesIO(b"fake-pdf-content"), "application/pdf"),
+        "file": ("uploaded-visible.pdf", io.BytesIO(b"%PDF-1.4\nfake-pdf-content"), "application/pdf"),
     }
     data = {
         "profile_id": str(profile_id),

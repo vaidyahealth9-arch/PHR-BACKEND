@@ -1,8 +1,9 @@
+import asyncio
 from datetime import date, datetime, timezone
 import logging
 import os
-import random
 import re
+import secrets
 import string
 import time
 import uuid
@@ -28,15 +29,24 @@ import crud
 import models
 import schemas
 from integrations import lims_client
-from ocr_service import infer_issued_date, infer_record_type, infer_tags
+from ocr_service import build_ocr_artifacts, infer_issued_date, infer_record_type, infer_tags
 from auth_lifecycle import AuthLifecycleManager, OTPPolicy
-from database import SessionLocal, engine
+from database import SessionLocal, engine, get_db
 from record_storage import build_record_storage
 from firebase_service import verify_firebase_id_token
+from routers.abha import router as abha_router
+from routers.checkin import router as checkin_router
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def _mask_phone(value: str | None) -> str:
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    if len(digits) <= 4:
+        return "****"
+    return f"***{digits[-4:]}"
 
 
 def _normalize_mobile(value: str | None) -> str | None:
@@ -99,10 +109,10 @@ def _authorize_internal_request(request: Request, target_mobile: str | None = No
                 google_requests.Request(),
                 audience=audience,
             )
-        except Exception as exc:
+        except Exception:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={"code": "INTERNAL_AUTH_INVALID", "message": f"Invalid service token: {exc}"},
+                detail={"code": "INTERNAL_AUTH_INVALID", "message": "Invalid service token"},
             )
 
         caller_email = str(payload.get("email") or "").strip().lower()
@@ -145,14 +155,34 @@ def _get_cors_origins() -> list[str]:
 record_storage = build_record_storage()
 
 app = FastAPI(title="PHR Backend API", version="1.0")
+app.include_router(abha_router)
+app.include_router(checkin_router)
 APP_STARTED_AT = datetime.now(timezone.utc)
 
 
 @app.on_event("startup")
 async def startup_event():
-    # Automatically create database tables if they do not exist
-    async with engine.begin() as conn:
-        await conn.run_sync(models.Base.metadata.create_all)
+    env = os.getenv("ENVIRONMENT", "development").lower()
+    auto_create = os.getenv("AUTO_CREATE_TABLES", "true" if env in {"development", "dev", "testing", "test"} else "false").lower() == "true"
+    if auto_create:
+        # Automatically create database tables in dev/test when Alembic is not used
+        async with engine.begin() as conn:
+            await conn.run_sync(models.Base.metadata.create_all)
+    # Ensure share_links supports LIMS report sharing on existing PostgreSQL databases
+    if engine.dialect.name == "postgresql":
+        from sqlalchemy import text
+        async with engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE share_links ALTER COLUMN record_id DROP NOT NULL"))
+            await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_order_id INTEGER"))
+            await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_owner_phone VARCHAR(32)"))
+            await conn.execute(text("ALTER TABLE uploaded_analytes ADD COLUMN IF NOT EXISTS test_name VARCHAR(160)"))
+            await conn.run_sync(
+                lambda sync_conn: models.Base.metadata.create_all(
+                    sync_conn,
+                    tables=[models.AbhaLink.__table__, models.AbhaConsent.__table__],
+                    checkfirst=True,
+                )
+            )
 
 
 # CORS Configuration - Allow frontend to make requests
@@ -162,6 +192,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -222,13 +253,17 @@ async def request_id_logging_middleware(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
-    if isinstance(exc.detail, dict):
-        code = str(exc.detail.get("code", f"HTTP_{exc.status_code}"))
-        message = str(exc.detail.get("message", "Request failed"))
-        details = exc.detail.get("details")
+    detail = exc.detail
+    if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+        detail = detail["error"]
+
+    if isinstance(detail, dict):
+        code = str(detail.get("code", f"HTTP_{exc.status_code}"))
+        message = str(detail.get("message", "Request failed"))
+        details = detail.get("details")
     else:
         code = f"HTTP_{exc.status_code}"
-        message = str(exc.detail)
+        message = str(detail)
         details = None
 
     return JSONResponse(
@@ -284,11 +319,6 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 # Dependency
-async def get_db():
-    async with SessionLocal() as db:
-        yield db
-
-
 @app.get("/")
 def read_root():
     return {"message": "Welcome to the PHR Backend Service"}
@@ -353,28 +383,38 @@ async def readiness(db: Session = Depends(get_db)) -> dict:
         }
     
     # Check GCS access (if configured)
-    if os.getenv("GOOGLE_CLOUD_PROJECT"):
+    storage_backend = os.getenv("RECORD_STORAGE_BACKEND", "local").strip().lower()
+    gcs_bucket = os.getenv("GCS_BUCKET_NAME", "").strip()
+    if storage_backend == "gcs" or gcs_bucket:
         try:
-            from google.cloud import storage
-            client = storage.Client()
-            # Simple connectivity check: list buckets (no-op)
-            _ = list(client.list_buckets(max_results=1))
+            def _check_gcs():
+                from google.cloud import storage
+                client = storage.Client()
+                _ = list(client.list_buckets(max_results=1))
+
+            await asyncio.to_thread(_check_gcs)
             components["gcs"] = {
                 "status": "ok",
-                "bucket": os.getenv("GCS_BUCKET_NAME", "unknown"),
+                "bucket": gcs_bucket or "unknown",
             }
-        except Exception as e:
+        except Exception:
             components["gcs"] = {
                 "status": "error",
-                "reason": str(e)[:100],
+                "reason": "GCS connectivity check failed",
             }
     
     # Check schema version (if applicable)
     try:
-        result = await db.execute(select(1))
-        components["schema_version"] = "current"
+        from sqlalchemy import text
+        version_res = await db.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
+        row = version_res.first()
+        components["schema_version"] = row[0] if row else "current"
     except Exception:
-        components["schema_version"] = "unknown"
+        try:
+            await db.execute(select(1))
+            components["schema_version"] = "current"
+        except Exception:
+            components["schema_version"] = "unknown"
     
     overall_status = "ready" if all(
         c.get("status") in ["ok", "not_configured"] 
@@ -382,22 +422,27 @@ async def readiness(db: Session = Depends(get_db)) -> dict:
         if isinstance(c, dict)
     ) else "not_ready"
     
-    return {
+    payload = {
         "status": overall_status,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "components": components,
     }
+    if overall_status != "ready":
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
 
 
 @app.post("/api/v1/auth/signup", response_model=schemas.UserProfile)
 async def signup(user: schemas.UserCreate, db: Session = Depends(get_db)):
-    db_user = await crud.get_user_by_phone(db, phone_number=user.contact_phone)
+    normalized_phone = _normalize_mobile(user.contact_phone) or user.contact_phone.strip()
+    db_user = await crud.get_user_by_phone(db, phone_number=normalized_phone)
     if db_user:
         raise HTTPException(
             status_code=400,
             detail={"code": "USER_ALREADY_EXISTS", "message": "User with this phone number already exists"},
         )
-    return await crud.create_user(db=db, user=user)
+    normalized_user = user.model_copy(update={"contact_phone": normalized_phone})
+    return await crud.create_user(db=db, user=normalized_user)
 
 
 @app.post("/api/v1/auth/login-password", response_model=schemas.Token)
@@ -459,45 +504,26 @@ async def send_otp(request: schemas.SendOTPRequest, db: Session = Depends(get_db
     if not allowed:
         raise HTTPException(status_code=429, detail=error)
     
-    # Generate 6-digit OTP (random 6-digit for real numbers, 123456 for test numbers/pytest)
+    # Generate 6-digit OTP (cryptographic 6-digit for real numbers, 123456 for test numbers/pytest)
     if (request.phone_number in ["9800122899", "1231231231", "9000000003"]) or (os.getenv("ENVIRONMENT") == "testing"):
         otp = "123456"
-        logger.info(f"Using test OTP for user: {request.phone_number}")
     else:
-        otp = f"{random.randint(100000, 999999)}"
+        otp = f"{secrets.randbelow(900000) + 100000}"
 
-
-
-
-        
     auth_lifecycle.issue_otp(request.phone_number, otp)
     
     # Store OTP in database
     db_user.otp = otp
     await db.commit()
-    
-    # Send SMS notification
-    try:
-        api_key = os.getenv("VITE_FIREBASE_API_KEY", "AIzaSyBJ0Gj1Rj8Vb0mWTV_feJ8UWE6l1hI5OfM")
-        digits = re.sub(r'\D', '', str(request.phone_number))
-        formatted_phone = f"+91{digits[-10:]}" if len(digits) >= 10 else f"+{digits}"
-        
-        logger.info(f"[SMS GATEWAY DISPATCH] Sent 6-digit OTP {otp} to {formatted_phone}")
-    except Exception as sms_err:
-        logger.warning(f"SMS dispatch warning: {sms_err}")
 
-
-    logger.info(f"OTP request authorized for user: {request.phone_number}. OTP: {otp}")
+    logger.info(f"OTP request authorized for user: {_mask_phone(request.phone_number)}")
     return {"phone_number": request.phone_number}
 
 
 
 
-@app.post("/api/v1/auth/verify-firebase-token", response_model=schemas.Token)
-async def verify_firebase_token(request: schemas.VerifyFirebaseTokenRequest, db: Session = Depends(get_db)):
-    id_token = request.id_token
-    
-    # Mock token check for development and automated integration testing
+def _extract_verified_phone_from_firebase_token(id_token: str) -> str:
+    """Verify a Firebase ID token (or dev/test mock token) and return the normalized phone number."""
     if (os.getenv("ENVIRONMENT", "development") in ["development", "testing"]) and id_token.startswith("mock-firebase-token:"):
         parts = id_token.split(":")
         phone = parts[1] if len(parts) > 1 else "9800122899"
@@ -523,6 +549,12 @@ async def verify_firebase_token(request: schemas.VerifyFirebaseTokenRequest, db:
             status_code=400,
             detail={"code": "INVALID_PHONE_NUMBER", "message": "Invalid phone number format"},
         )
+    return normalized_phone
+
+
+@app.post("/api/v1/auth/verify-firebase-token", response_model=schemas.Token)
+async def verify_firebase_token(request: schemas.VerifyFirebaseTokenRequest, db: Session = Depends(get_db)):
+    normalized_phone = _extract_verified_phone_from_firebase_token(request.id_token)
 
     db_user = await crud.get_user_by_phone(db, phone_number=normalized_phone)
     if not db_user:
@@ -616,6 +648,36 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 optional_bearer = HTTPBearer(auto_error=False)
 
 
+async def _is_jti_revoked(db: Session, jti: str | None) -> bool:
+    if not jti:
+        return False
+    if auth_lifecycle.is_token_revoked(jti):
+        return True
+    try:
+        res = await db.execute(select(models.RevokedToken.id).where(models.RevokedToken.jti == jti))
+        if res.scalar_one_or_none() is not None:
+            auth_lifecycle.revoke_token_jti(jti)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _revoke_jti(db: Session, jti: str | None, exp: int | float | None = None) -> None:
+    if not jti:
+        return
+    auth_lifecycle.revoke_token_jti(jti)
+    try:
+        existing = await db.execute(select(models.RevokedToken.id).where(models.RevokedToken.jti == jti))
+        if existing.scalar_one_or_none() is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).replace(tzinfo=None) if exp else None
+            db.add(models.RevokedToken(jti=jti, revoked_at=now, expires_at=expires_at))
+            await db.commit()
+    except Exception:
+        await db.rollback()
+
+
 @app.post("/api/v1/auth/refresh")
 async def refresh_token(request: schemas.RefreshTokenRequest, db: Session = Depends(get_db)):
     try:
@@ -633,7 +695,7 @@ async def refresh_token(request: schemas.RefreshTokenRequest, db: Session = Depe
         )
 
     jti = payload.get("jti")
-    if auth_lifecycle.is_token_revoked(jti):
+    if await _is_jti_revoked(db, jti):
         raise HTTPException(
             status_code=401,
             detail={"code": "TOKEN_REVOKED", "message": "Refresh token has been revoked"},
@@ -660,7 +722,7 @@ async def refresh_token(request: schemas.RefreshTokenRequest, db: Session = Depe
         full_name = "User"
 
     # Rotate refresh token
-    auth_lifecycle.revoke_token_jti(jti)
+    await _revoke_jti(db, jti, payload.get("exp"))
 
     new_access_token = auth.create_access_token(
         data={"sub": db_user.contact_phone, "user_id": str(db_user.id), "name": full_name}
@@ -680,12 +742,13 @@ async def refresh_token(request: schemas.RefreshTokenRequest, db: Session = Depe
 async def logout(
     request: schemas.LogoutRequest,
     credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
+    db: Session = Depends(get_db),
 ):
     # Revoke access token (if provided)
     if credentials and credentials.credentials:
         try:
             access_payload = auth.decode_token(credentials.credentials)
-            auth_lifecycle.revoke_token_jti(access_payload.get("jti"))
+            await _revoke_jti(db, access_payload.get("jti"), access_payload.get("exp"))
         except JWTError:
             pass
 
@@ -693,7 +756,7 @@ async def logout(
     if request.refresh_token:
         try:
             refresh_payload = auth.decode_token(request.refresh_token)
-            auth_lifecycle.revoke_token_jti(refresh_payload.get("jti"))
+            await _revoke_jti(db, refresh_payload.get("jti"), refresh_payload.get("exp"))
         except JWTError:
             pass
 
@@ -713,7 +776,7 @@ async def get_current_user(
         if payload.get("type") != "access":
             raise credentials_exception
 
-        if auth_lifecycle.is_token_revoked(payload.get("jti")):
+        if await _is_jti_revoked(db, payload.get("jti")):
             raise HTTPException(
                 status_code=401,
                 detail={"code": "TOKEN_REVOKED", "message": "Access token has been revoked"},
@@ -726,6 +789,8 @@ async def get_current_user(
     except JWTError:
         raise credentials_exception
     user = await crud.get_user_by_phone(db, phone_number=phone_number)
+    if user is None:
+        raise credentials_exception
     return user
 
 
@@ -735,6 +800,21 @@ async def set_password(
     current_user: models.PhrUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if request.firebase_id_token:
+        verified_phone = _extract_verified_phone_from_firebase_token(request.firebase_id_token)
+        user_phone = _normalize_mobile(current_user.contact_phone or "")
+        if not user_phone or verified_phone != user_phone:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "PHONE_MISMATCH", "message": "Verified phone number does not match this account"},
+            )
+    elif current_user.password_hash:
+        if not request.current_password or not crud.verify_password(request.current_password, current_user.password_hash):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "REAUTH_REQUIRED", "message": "Current password or OTP verification is required to change password"},
+            )
+
     if not request.password or len(request.password) < 6:
         raise HTTPException(
             status_code=400,
@@ -781,6 +861,7 @@ def _to_user_profile_response(user: models.PhrUser) -> schemas.UserProfile:
         country=user.country,
         full_name=full_name,
         age=age,
+        has_password=bool(user.password_hash),
     )
 
 
@@ -844,41 +925,7 @@ async def get_user_by_access_code(
         )
 
 
-    # Calculate full name
-    full_name = db_user.first_name or ""
-    if db_user.middle_name:
-        full_name = f"{full_name} {db_user.middle_name}".strip()
-    if db_user.last_name:
-        full_name = f"{full_name} {db_user.last_name}".strip()
-    if not full_name:
-        full_name = "User"
-
-    # Calculate age
-    age = None
-    if db_user.date_of_birth:
-        today = datetime.now().date()
-        age = today.year - db_user.date_of_birth.year
-        if (today.month, today.day) < (db_user.date_of_birth.month, db_user.date_of_birth.day):
-            age -= 1
-
-    return schemas.UserProfile(
-        id=db_user.id,
-        first_name=db_user.first_name,
-        last_name=db_user.last_name,
-        middle_name=db_user.middle_name,
-        gender=db_user.gender,
-        date_of_birth=db_user.date_of_birth,
-        contact_phone=db_user.contact_phone,
-        contact_email=db_user.contact_email,
-        address_line1=db_user.address_line1,
-        address_line2=db_user.address_line2,
-        city=db_user.city,
-        state=db_user.state,
-        postal_code=db_user.postal_code,
-        country=db_user.country,
-        full_name=full_name,
-        age=age,
-    )
+    return _to_user_profile_response(db_user)
 
 @app.get("/api/v1/auth/users/by-phone/{phone_number}", response_model=schemas.UserProfile)
 async def get_user_by_phone_number(
@@ -895,42 +942,8 @@ async def get_user_by_phone_number(
             status_code=404,
             detail={"code": "USER_NOT_FOUND", "message": "User not found with this phone number"},
         )
-    
-    # Calculate full name
-    full_name = db_user.first_name or ""
-    if db_user.middle_name:
-        full_name = f"{full_name} {db_user.middle_name}".strip()
-    if db_user.last_name:
-        full_name = f"{full_name} {db_user.last_name}".strip()
-    if not full_name:
-        full_name = "User"
-    
-    # Calculate age
-    age = None
-    if db_user.date_of_birth:
-        today = datetime.now().date()
-        age = today.year - db_user.date_of_birth.year
-        if (today.month, today.day) < (db_user.date_of_birth.month, db_user.date_of_birth.day):
-            age -= 1
-            
-    return schemas.UserProfile(
-        id=db_user.id,
-        first_name=db_user.first_name,
-        last_name=db_user.last_name,
-        middle_name=db_user.middle_name,
-        gender=db_user.gender,
-        date_of_birth=db_user.date_of_birth,
-        contact_phone=db_user.contact_phone,
-        contact_email=db_user.contact_email,
-        address_line1=db_user.address_line1,
-        address_line2=db_user.address_line2,
-        city=db_user.city,
-        state=db_user.state,
-        postal_code=db_user.postal_code,
-        country=db_user.country,
-        full_name=full_name,
-        age=age,
-    )
+
+    return _to_user_profile_response(db_user)
 
 
 async def _get_profile_by_id_or_primary(
@@ -956,7 +969,7 @@ async def get_linked_lims_reports(
     db: Session = Depends(get_db)
 ):
     """Fetch LIMS reports for the current PHR user based on mobile number matching"""
-    logger.info(f"API CALL: get_linked_lims_reports for {current_user.contact_phone}, profile_id={profile_id}")
+    logger.info(f"API CALL: get_linked_lims_reports for {_mask_phone(current_user.contact_phone)}, profile_id={profile_id}")
     profile = await _get_profile_by_id_or_primary(db, current_user, profile_id)
     if not profile:
         return []
@@ -969,6 +982,34 @@ async def get_linked_lims_reports(
     ]
 
 
+def _sanitize_filename_part(value: Optional[str], fallback: str = "na") -> str:
+    if not value:
+        return fallback
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    return cleaned or fallback
+
+
+def _build_phr_record_filename(
+    record_type: Optional[str],
+    title: Optional[str],
+    patient_name: Optional[str],
+    issued_date: Optional[str],
+    record_id: int,
+    ext: str = ".pdf",
+) -> str:
+    parts = [
+        _sanitize_filename_part(record_type, "Record"),
+        _sanitize_filename_part(title, "Document"),
+    ]
+    if patient_name:
+        parts.append(_sanitize_filename_part(patient_name, "Patient"))
+    parts.append(_sanitize_filename_part(issued_date if issued_date and issued_date != "N/A" else None, "undated"))
+    parts.append(f"REC{record_id}")
+    normalized_ext = ext if ext.startswith(".") else f".{ext}"
+    return "_".join(parts) + normalized_ext
+
+
 @app.get("/api/v1/linked/lims/reports/{report_id}/pdf")
 async def download_linked_lims_report_pdf(
     report_id: int,
@@ -977,7 +1018,7 @@ async def download_linked_lims_report_pdf(
     current_user: models.PhrUser = Depends(get_current_user),
 ):
     """Proxy the signed LIMS report PDF to the authenticated PHR user."""
-    logger.info(f"API CALL: download_linked_lims_report_pdf for report_id={report_id}, user={current_user.contact_phone}")
+    logger.info(f"API CALL: download_linked_lims_report_pdf for report_id={report_id}, user={_mask_phone(current_user.contact_phone)}")
     pdf_result = await lims_client.get_lims_report_pdf(
         report_id,
         current_user.contact_phone,
@@ -990,12 +1031,18 @@ async def download_linked_lims_report_pdf(
             detail={"code": "REPORT_PDF_NOT_FOUND", "message": "Signed report PDF not available"},
         )
 
-    pdf_bytes, content_type = pdf_result
+    if len(pdf_result) == 3:
+        pdf_bytes, content_type, upstream_filename = pdf_result
+    else:
+        pdf_bytes, content_type = pdf_result
+        upstream_filename = None
+
+    resolved_filename = upstream_filename or f"LabReport_{report_id}_{_sanitize_filename_part(report_type, 'regular')}.pdf"
     return StreamingResponse(
         iter([pdf_bytes]),
         media_type=content_type or "application/pdf",
         headers={
-            "Content-Disposition": f"inline; filename=report-{report_id}.pdf",
+            "Content-Disposition": f'inline; filename="{resolved_filename}"',
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",
             "Expires": "0",
@@ -1010,7 +1057,7 @@ async def get_linked_lims_bills(
     db: Session = Depends(get_db)
 ):
     """Fetch LIMS bills for the current PHR user based on mobile number matching"""
-    logger.info(f"API CALL: get_linked_lims_bills for {current_user.contact_phone}, profile_id={profile_id}")
+    logger.info(f"API CALL: get_linked_lims_bills for {_mask_phone(current_user.contact_phone)}, profile_id={profile_id}")
     profile = await _get_profile_by_id_or_primary(db, current_user, profile_id)
     patient_name = profile.full_name if profile else None
     return await lims_client.get_lims_bills(current_user.contact_phone, patient_name=patient_name)
@@ -1023,7 +1070,7 @@ async def get_linked_lims_analyte_history(
     db: Session = Depends(get_db)
 ):
     """Fetch LIMS analyte history for the current PHR user based on mobile number matching"""
-    logger.info(f"API CALL: get_linked_lims_analyte_history for {current_user.contact_phone}, profile_id={profile_id}")
+    logger.info(f"API CALL: get_linked_lims_analyte_history for {_mask_phone(current_user.contact_phone)}, profile_id={profile_id}")
     profile = await _get_profile_by_id_or_primary(db, current_user, profile_id)
     patient_name = profile.full_name if profile else None
     res = await lims_client.get_lims_analyte_history(current_user.contact_phone, patient_name=patient_name)
@@ -1062,6 +1109,18 @@ def _split_csv_tags(value: str | None) -> list[str]:
 
 def _to_ocr_response(record: models.UploadedRecord) -> schemas.OCRExtractionResponse:
     ocr = record.ocr_result
+    analyte_rows = [
+        schemas.ExtractedAnalyteSchema(
+            analyte_name=a.analyte_name,
+            value=a.value,
+            numeric_value=float(a.numeric_value) if a.numeric_value is not None else None,
+            unit=a.unit,
+            reference_range=a.reference_range,
+            status=a.status,
+            test_name=a.test_name,
+        )
+        for a in (getattr(record, "analytes", None) or [])
+    ]
     return schemas.OCRExtractionResponse(
         record_id=record.id,
         status=ocr.status if ocr else "pending",
@@ -1071,6 +1130,7 @@ def _to_ocr_response(record: models.UploadedRecord) -> schemas.OCRExtractionResp
         extracted_source_facility=ocr.extracted_source_facility if ocr else None,
         extracted_source_doctor=ocr.extracted_source_doctor if ocr else None,
         extracted_tags=_split_csv_tags(ocr.extracted_tags if ocr else None),
+        analytes=analyte_rows,
         confidence=float(ocr.confidence) if ocr and ocr.confidence is not None else None,
         is_confirmed=bool(ocr.is_confirmed) if ocr else False,
         confirmed_tags=_split_csv_tags(ocr.confirmed_tags if ocr else None),
@@ -1192,7 +1252,7 @@ async def list_profiles(current_user: models.PhrUser = Depends(get_current_user)
             if new_profiles_to_create:
                 db.add_all(new_profiles_to_create)
                 await db.commit()
-                logger.info(f"Auto-created {len(new_profiles_to_create)} profiles from LIMS for {current_user.contact_phone}")
+                logger.info(f"Auto-created {len(new_profiles_to_create)} profiles from LIMS for {_mask_phone(current_user.contact_phone)}")
     except Exception as e:
         logger.error(f"Error syncing LIMS profiles: {str(e)}")
 
@@ -1393,7 +1453,7 @@ async def read_records(
     patient = await crud.get_patient_by_phone(db, phone_number=current_user.contact_phone)
     if not patient:
         # Return empty list payload if no patient record found
-        logger.info(f"No patient record found for phone: {current_user.contact_phone}")
+        logger.info(f"No patient record found for phone: {_mask_phone(current_user.contact_phone)}")
         return schemas.RecordListResponse(items=[], total=0, page=page, page_size=page_size, total_pages=0)
     
     records_data, total = await crud.get_records(
@@ -1493,10 +1553,11 @@ async def read_records_by_profile(
 
     # Merge lab service records (LIMS)
     legacy_items: list[schemas.Record] = []
-    if True: # Now enabled for all profiles
-        owner_result = await db.execute(select(models.PhrUser).where(models.PhrUser.id == profile.owner_user_id))
-        owner_user = owner_result.scalars().first()
-        if owner_user:
+    lims_items: list[schemas.Record] = []
+    owner_result = await db.execute(select(models.PhrUser).where(models.PhrUser.id == profile.owner_user_id))
+    owner_user = owner_result.scalars().first()
+    if owner_user:
+        if profile.is_primary:
             patient = await crud.get_patient_by_phone(db, phone_number=owner_user.contact_phone)
             if patient:
                 legacy_records, _ = await crud.get_records(
@@ -1532,7 +1593,6 @@ async def read_records_by_profile(
                 ]
 
         # Fetch and merge linked laboratory records from LIMS for this specific profile
-        lims_items: list[schemas.Record] = []
         try:
             # We fetch all reports for the mobile number, but filter for this profile's name
             lims_reports = await lims_client.get_lims_reports(owner_user.contact_phone)
@@ -1557,7 +1617,28 @@ async def read_records_by_profile(
                 if r.get("patientName", "").lower().strip() == profile_name_lower
             ]
             if lims_items:
-                logger.info(f"Merged {len(lims_items)} reports from LIMS for profile {profile.full_name}")
+                if search:
+                    s_low = search.strip().lower()
+                    lims_items = [
+                        item for item in lims_items
+                        if s_low in (item.display_id or "").lower()
+                        or s_low in (item.lab_name or "").lower()
+                        or any(s_low in (t or "").lower() for t in (item.test_names or []))
+                    ]
+                if record_type:
+                    rt_low = record_type.strip().lower()
+                    lims_items = [item for item in lims_items if (item.metadata.record_type or "").lower() == rt_low]
+                if source:
+                    src_low = source.strip().lower()
+                    lims_items = [item for item in lims_items if src_low in (item.metadata.source or "").lower() or src_low in (item.lab_name or "").lower()]
+                if record_status:
+                    st_low = record_status.strip().lower()
+                    lims_items = [item for item in lims_items if (item.status or "").lower() == st_low]
+                if from_date:
+                    lims_items = [item for item in lims_items if (item.date or "")[:10] >= from_date.isoformat()]
+                if to_date:
+                    lims_items = [item for item in lims_items if (item.date or "")[:10] <= to_date.isoformat()]
+                logger.info(f"Merged {len(lims_items)} reports from LIMS for profile_id={profile_id}")
         except Exception as e:
             logger.error(f"Error merging LIMS reports for profile {profile_id}: {str(e)}")
 
@@ -1601,7 +1682,7 @@ async def read_records_by_profile(
 async def upload_record(
     profile_id: int = Form(...),
     record_type: str = Form("lab_report"),
-    title: str = Form(...),
+    title: str | None = Form(None),
     description: str | None = Form(None),
     issued_date: str | None = Form(None),
     source_facility: str | None = Form(None),
@@ -1611,10 +1692,48 @@ async def upload_record(
     db: Session = Depends(get_db),
 ):
     allowed_types = {"application/pdf", "image/jpeg", "image/png", "image/jpg", "image/webp"}
+    allowed_extensions = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
+    max_upload_bytes = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(15 * 1024 * 1024)))
+
     if file.content_type not in allowed_types:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_FILE_TYPE", "message": "Only PDF and image files are supported"},
+        )
+
+    _, file_ext = os.path.splitext(file.filename or "")
+    if file_ext.lower() not in allowed_extensions:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_FILE_EXTENSION", "message": "Unsupported file extension"},
+        )
+
+    header = await file.read(16)
+    file.file.seek(0, os.SEEK_END)
+    file_size = file.file.tell()
+    file.file.seek(0)
+
+    if file_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "EMPTY_FILE", "message": "Uploaded file is empty"},
+        )
+    if file_size > max_upload_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={"code": "FILE_TOO_LARGE", "message": "File exceeds maximum allowed size of 15 MB"},
+        )
+
+    is_valid_magic = (
+        header.startswith(b"%PDF-")
+        or header.startswith(b"\xff\xd8\xff")
+        or header.startswith(b"\x89PNG\r\n\x1a\n")
+        or (header.startswith(b"RIFF") and header[8:12] == b"WEBP")
+    )
+    if not is_valid_magic:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_FILE_CONTENT", "message": "File content does not match a valid PDF or image"},
         )
 
     profile = await crud.get_profile_if_accessible(db, profile_id, current_user)
@@ -1631,15 +1750,21 @@ async def upload_record(
             detail={"code": "PROFILE_EDIT_FORBIDDEN", "message": "You are not allowed to upload to this profile"},
         )
 
-    stored_file = record_storage.save_upload(file, owner_user_id=profile.owner_user_id, profile_id=profile.id)
+    stored_file = await asyncio.to_thread(
+        record_storage.save_upload,
+        file,
+        owner_user_id=profile.owner_user_id,
+        profile_id=profile.id,
+    )
 
+    resolved_title = (title or "").strip() or (stored_file.original_filename or "Uploaded Record")
     parsed_date = infer_issued_date(issued_date)
     saved_record = await crud.create_uploaded_record(
         db,
         profile=profile,
         owner_user=current_user,
         record_type=record_type,
-        title=title.strip(),
+        title=resolved_title,
         description=description.strip() if description else None,
         issued_date=parsed_date,
         source_facility=source_facility.strip() if source_facility else None,
@@ -1689,6 +1814,19 @@ async def read_record_details(
             else uploaded_record.created_at.isoformat()
         )
 
+        analyte_items = [
+            schemas.Analyte(
+                name=a.analyte_name,
+                result=a.value,
+                unit=a.unit or "",
+                reference_range=a.reference_range or "",
+                status_color="RED" if (a.status or "").lower() in {"high", "low"} else "GREEN",
+                method="OCR Extracted",
+                test_name=a.test_name,
+            )
+            for a in (uploaded_record.analytes or [])
+        ]
+
         return schemas.RecordDetails(
             order_details=schemas.Record(
                 order_id=record_id,
@@ -1704,7 +1842,7 @@ async def read_record_details(
                     tags=tags,
                 ),
             ),
-            analytes=[],
+            analytes=analyte_items,
         )
 
     encoded_lims_id = _decode_lims_record_order_id(record_id)
@@ -1736,6 +1874,7 @@ async def read_record_details(
                     reference_range=a["referenceRange"] or "",
                     status_color=a["statusColor"] or "GREEN",
                     method="",
+                    test_name=a.get("testName"),
                 )
                 for a in lims_details.get("analytes", [])
             ],
@@ -1814,28 +1953,36 @@ async def download_record_file(
         
         if format == "pdf":
             try:
-                from weasyprint import HTML, CSS
-                from io import BytesIO
-                
-                pdf_bytes = HTML(string=html_content).write_pdf()
-                
+                from weasyprint import HTML
+
+                pdf_bytes = await asyncio.to_thread(lambda: HTML(string=html_content).write_pdf())
+                pdf_filename = _build_phr_record_filename(
+                    record_type=context.get("record_type"),
+                    title=context.get("title"),
+                    patient_name=context.get("patient_name"),
+                    issued_date=context.get("record_date"),
+                    record_id=record_id,
+                    ext=".pdf",
+                )
+
                 return StreamingResponse(
                     iter([pdf_bytes]),
                     media_type="application/pdf",
                     headers={
-                        "Content-Disposition": f"attachment; filename=report_{record_id}.pdf",
+                        "Content-Disposition": f'attachment; filename="{pdf_filename}"',
                         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                         "Pragma": "no-cache",
                         "Expires": "0",
                     },
                 )
             except Exception as e:
+                logger.exception("PDF generation failed for record_id=%s: %s", record_id, e)
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail=_error_payload(
                         request,
                         "PDF_GENERATION_FAILED",
-                        f"Failed to generate PDF: {str(e)}",
+                        "Failed to generate PDF report",
                     ),
                 )
         else:  # HTML
@@ -1849,17 +1996,29 @@ async def download_record_file(
     if not uploaded_record:
         raise HTTPException(status_code=404, detail="Record not found")
 
-    file_path = uploaded_record.file_path
-    if hasattr(record_storage, "base_dir"):
-        file_path = os.path.join(record_storage.base_dir, file_path)
-    
-    if not os.path.exists(file_path):
+    file_bytes = await asyncio.to_thread(record_storage.read_upload, uploaded_record.file_path)
+    if file_bytes is None:
         raise HTTPException(status_code=404, detail="File not found on server")
 
-    return FileResponse(
-        path=file_path,
-        filename=uploaded_record.file_name,
-        media_type=uploaded_record.mime_type or "application/octet-stream"
+    _, orig_ext = os.path.splitext(uploaded_record.file_name or "")
+    download_filename = _build_phr_record_filename(
+        record_type=uploaded_record.record_type,
+        title=uploaded_record.title,
+        patient_name=uploaded_record.profile.full_name if uploaded_record.profile else None,
+        issued_date=str(uploaded_record.issued_date) if uploaded_record.issued_date else None,
+        record_id=record_id,
+        ext=orig_ext or ".bin",
+    )
+
+    return StreamingResponse(
+        iter([file_bytes]),
+        media_type=uploaded_record.mime_type or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{download_filename}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
     )
 
 
@@ -1906,9 +2065,45 @@ async def download_report(
 # MVP scope keeps auth, profiles, records, OCR, and linked LIMS endpoints.
 
 
+async def _run_ocr_job(record_id: int) -> None:
+    async with SessionLocal() as bg_db:
+        res = await bg_db.execute(
+            select(models.UploadedRecord)
+            .options(selectinload(models.UploadedRecord.ocr_result), selectinload(models.UploadedRecord.analytes))
+            .where(models.UploadedRecord.id == record_id)
+        )
+        rec = res.scalars().first()
+        if not rec:
+            return
+        file_bytes = await asyncio.to_thread(record_storage.read_upload, rec.file_path)
+        artifacts = await asyncio.to_thread(
+            build_ocr_artifacts,
+            file_path=rec.file_path,
+            mime_type=rec.mime_type,
+            filename=rec.file_name,
+            title=rec.title,
+            declared_record_type=rec.record_type,
+            file_bytes=file_bytes,
+        )
+        await crud.complete_ocr_extraction(
+            bg_db,
+            rec,
+            extracted_record_type=artifacts["extracted_record_type"],
+            extracted_title=artifacts["extracted_title"],
+            extracted_issued_date=artifacts["extracted_issued_date"],
+            extracted_source_facility=rec.source_facility or artifacts["extracted_source_facility"],
+            extracted_source_doctor=rec.source_doctor or artifacts["extracted_source_doctor"],
+            extracted_tags=artifacts["extracted_tags"],
+            confidence=artifacts["confidence"],
+            raw_text=artifacts["raw_text"],
+            analytes=artifacts.get("analytes", []),
+        )
+
+
 @app.post("/api/v1/ocr/extract/{record_id}")
 async def extract_ocr(
     record_id: int,
+    async_mode: bool = Query(default=False),
     current_user: models.PhrUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1928,24 +2123,33 @@ async def extract_ocr(
 
     await crud.mark_ocr_processing(db, record)
 
-    extracted_type = infer_record_type(record.file_name, declared=record.record_type)
-    extracted_title = record.title or record.file_name
-    extracted_tags = infer_tags(record.title, record.file_name)
-    extracted_date = record.issued_date or infer_issued_date(record.file_name)
-    extracted_source_facility = record.source_facility
-    extracted_source_doctor = record.source_doctor
+    if async_mode:
+        asyncio.create_task(_run_ocr_job(record.id))
+        return _to_ocr_response(record)
+
+    file_bytes = await asyncio.to_thread(record_storage.read_upload, record.file_path)
+    artifacts = await asyncio.to_thread(
+        build_ocr_artifacts,
+        file_path=record.file_path,
+        mime_type=record.mime_type,
+        filename=record.file_name,
+        title=record.title,
+        declared_record_type=record.record_type,
+        file_bytes=file_bytes,
+    )
 
     completed = await crud.complete_ocr_extraction(
         db,
         record,
-        extracted_record_type=extracted_type,
-        extracted_title=extracted_title,
-        extracted_issued_date=extracted_date,
-        extracted_source_facility=extracted_source_facility,
-        extracted_source_doctor=extracted_source_doctor,
-        extracted_tags=extracted_tags,
-        confidence=0.85,
-        raw_text=f"Simulated OCR text for {record.file_name}",
+        extracted_record_type=artifacts["extracted_record_type"],
+        extracted_title=artifacts["extracted_title"],
+        extracted_issued_date=artifacts["extracted_issued_date"],
+        extracted_source_facility=record.source_facility or artifacts["extracted_source_facility"],
+        extracted_source_doctor=record.source_doctor or artifacts["extracted_source_doctor"],
+        extracted_tags=artifacts["extracted_tags"],
+        confidence=artifacts["confidence"],
+        raw_text=artifacts["raw_text"],
+        analytes=artifacts.get("analytes", []),
     )
 
     return _to_ocr_response(completed)
@@ -2014,7 +2218,19 @@ async def summarize_report(
 ):
     """Generate a plain-language summary of a record"""
     request_id = request.state.request_id
-    
+
+    encoded_lims_id = _decode_lims_record_order_id(record_id)
+    if encoded_lims_id is not None:
+        lims_details = await lims_client.get_lims_report_details(encoded_lims_id, current_user.contact_phone)
+        if not lims_details:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=_error_payload(request, "RECORD_NOT_FOUND", "LIMS record not found or not accessible"),
+            )
+        summary = crud.build_lims_report_summary(record_id, lims_details)
+        summary["generated_at"] = datetime.now(timezone.utc).isoformat()
+        return summary
+
     normalized_record_id = _normalize_uploaded_record_id(record_id)
     record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
     if not record:
@@ -2325,7 +2541,32 @@ async def create_share_link(
 ):
     """Create a secure share link for a record"""
     request_id = request.state.request_id
-    
+
+    encoded_lims_id = _decode_lims_record_order_id(record_id)
+    if encoded_lims_id is not None:
+        lims_details = await lims_client.get_lims_report_details(encoded_lims_id, current_user.contact_phone)
+        if not lims_details:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=_error_payload(request, "RECORD_NOT_FOUND", "LIMS record not found or not accessible"),
+            )
+        share_link = await crud.create_share_link(
+            db,
+            record_id=None,
+            owner_user_id=current_user.id,
+            recipient_email=payload.recipient_email,
+            access_duration_hours=payload.access_duration_hours,
+            lims_order_id=encoded_lims_id,
+            lims_owner_phone=current_user.contact_phone,
+        )
+        app_url = os.getenv("APP_URL", "http://localhost:5173").rstrip("/")
+        return {
+            "share_token": share_link.token,
+            "link": f"{app_url}/share/{share_link.token}",
+            "expires_at": share_link.expires_at.isoformat(),
+            "recipient_email": share_link.recipient_email,
+        }
+
     normalized_record_id = _normalize_uploaded_record_id(record_id)
     record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
     if not record:
@@ -2349,8 +2590,8 @@ async def create_share_link(
         access_duration_hours=payload.access_duration_hours,
     )
     
-    # Generate shareable URL (frontend will construct the full URL)
-    app_url = os.getenv("APP_URL", "https://phr.app")
+    # Generate shareable URL
+    app_url = os.getenv("APP_URL", "http://localhost:5173").rstrip("/")
     share_url = f"{app_url}/share/{share_link.token}"
     
     return {
@@ -2370,7 +2611,28 @@ async def list_share_links(
 ):
     """List all active share links for a record"""
     request_id = request.state.request_id
-    
+
+    encoded_lims_id = _decode_lims_record_order_id(record_id)
+    if encoded_lims_id is not None:
+        lims_details = await lims_client.get_lims_report_details(encoded_lims_id, current_user.contact_phone)
+        if not lims_details:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=_error_payload(request, "RECORD_NOT_FOUND", "LIMS record not found or not accessible"),
+            )
+        links = await crud.list_share_links(db, None, current_user.id, lims_order_id=encoded_lims_id)
+        return [
+            {
+                "id": link.id,
+                "token": link.token,
+                "recipient_email": link.recipient_email,
+                "expires_at": link.expires_at.isoformat(),
+                "is_revoked": link.is_revoked,
+                "created_at": link.created_at.isoformat(),
+            }
+            for link in links
+        ]
+
     normalized_record_id = _normalize_uploaded_record_id(record_id)
     record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
     if not record:
@@ -2410,7 +2672,17 @@ async def revoke_share_link(
 ):
     """Revoke a share link"""
     request_id = request.state.request_id
-    
+
+    encoded_lims_id = _decode_lims_record_order_id(record_id)
+    if encoded_lims_id is not None:
+        success = await crud.revoke_share_link(db, None, token, current_user.id, lims_order_id=encoded_lims_id)
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=_error_payload(request, "SHARE_LINK_NOT_FOUND", "Share link not found"),
+            )
+        return {"status": "ok"}
+
     normalized_record_id = _normalize_uploaded_record_id(record_id)
     record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
     if not record:
@@ -2459,11 +2731,7 @@ async def delete_uploaded_record(
         )
     
     try:
-        file_path = record.file_path
-        if hasattr(record_storage, "base_dir"):
-            file_path = os.path.join(record_storage.base_dir, file_path)
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        await asyncio.to_thread(record_storage.delete_upload, record.file_path)
     except Exception as e:
         logger.error(f"Failed to delete file from storage: {e}")
 
@@ -2487,9 +2755,38 @@ async def access_shared_report(
             detail=_error_payload(request, "SHARE_LINK_EXPIRED_OR_REVOKED", "This share link is invalid, expired, or has been revoked"),
         )
     
+    shared_by_name = "Vaidya User"
+    if share_link.owner_user:
+        owner_name = f"{share_link.owner_user.first_name or ''} {share_link.owner_user.last_name or ''}".strip()
+        shared_by_name = owner_name or _mask_phone(share_link.owner_user.contact_phone)
+
+    if share_link.lims_order_id is not None:
+        owner_phone = share_link.lims_owner_phone or (share_link.owner_user.contact_phone if share_link.owner_user else "")
+        lims_details = await lims_client.get_lims_report_details(share_link.lims_order_id, owner_phone)
+        if not lims_details:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=_error_payload(request, "RECORD_NOT_FOUND", "Shared LIMS report is no longer available"),
+            )
+        encoded_id = _encode_lims_record_order_id(share_link.lims_order_id)
+        summary = crud.build_lims_report_summary(encoded_id, lims_details)
+        return {
+            "record": {
+                "id": encoded_id,
+                "title": summary["title"],
+                "record_type": "lab_report",
+                "issued_date": str(lims_details.get("createdAt") or "")[:10] or None,
+                "source_facility": lims_details.get("labName") or "LIMS Laboratory",
+                "source_doctor": None,
+            },
+            "summary": summary,
+            "shared_by": shared_by_name,
+            "expires_at": share_link.expires_at.isoformat(),
+        }
+
     record = share_link.record
     summary = await crud.generate_report_summary(db, record.id)
-    
+
     return {
         "record": {
             "id": record.id,
@@ -2500,7 +2797,7 @@ async def access_shared_report(
             "source_doctor": record.source_doctor,
         },
         "summary": summary,
-        "shared_by": share_link.owner_user.contact_phone if share_link.owner_user else "Unknown",
+        "shared_by": shared_by_name,
         "expires_at": share_link.expires_at.isoformat(),
     }
 

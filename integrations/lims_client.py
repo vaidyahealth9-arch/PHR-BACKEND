@@ -1,5 +1,6 @@
 import os
 import logging
+import re
 from typing import Optional
 
 from integrations.internal_service_client import InternalServiceClient
@@ -27,8 +28,14 @@ _internal_client = InternalServiceClient(
     circuit_cooldown_seconds=30,
 )
 
+def _mask_mobile(mobile: str) -> str:
+    digits = re.sub(r"\D", "", str(mobile or ""))
+    return f"***{digits[-4:]}" if len(digits) > 4 else "****"
+
+
 async def get_lims_reports(mobile: str) -> list[dict]:
-    logger.info("Fetching LIMS reports for mobile: %s", mobile)
+    masked = _mask_mobile(mobile)
+    logger.info("Fetching LIMS reports for mobile: %s", masked)
     try:
         response = await _internal_client.request(
             method="GET",
@@ -39,7 +46,7 @@ async def get_lims_reports(mobile: str) -> list[dict]:
         )
         if response.status_code == 200:
             reports = response.json()
-            logger.info("Successfully fetched %s reports from LIMS for %s", len(reports), mobile)
+            logger.info("Successfully fetched %s reports from LIMS for %s", len(reports), masked)
             return reports
         logger.error("LIMS reports fetch error: %s - %s", response.status_code, response.text)
         return []
@@ -49,7 +56,8 @@ async def get_lims_reports(mobile: str) -> list[dict]:
 
 
 async def get_lims_bills(mobile: str, patient_name: Optional[str] = None) -> list[dict]:
-    logger.info("Fetching LIMS bills for mobile: %s, patient_name: %s", mobile, patient_name)
+    masked = _mask_mobile(mobile)
+    logger.info("Fetching LIMS bills for mobile: %s", masked)
     params = {"mobile": mobile}
     if patient_name:
         params["patientName"] = patient_name
@@ -63,7 +71,7 @@ async def get_lims_bills(mobile: str, patient_name: Optional[str] = None) -> lis
         )
         if response.status_code == 200:
             bills = response.json()
-            logger.info("Successfully fetched %s bills from LIMS for %s", len(bills), mobile)
+            logger.info("Successfully fetched %s bills from LIMS for %s", len(bills), masked)
             return bills
         logger.error("LIMS bills fetch error: %s - %s", response.status_code, response.text)
         return []
@@ -92,12 +100,19 @@ async def get_lims_report_details(report_id: int, mobile: str) -> dict | None:
         return None
 
 
+def _extract_filename_from_disposition(header_value: Optional[str]) -> Optional[str]:
+    if not header_value:
+        return None
+    match = re.search(r'filename="?([^";]+)"?', header_value)
+    return match.group(1).strip() if match else None
+
+
 async def get_lims_report_pdf(
     report_id: int,
     mobile: str,
     report_type: str = "regular",
     with_header: bool = True,
-) -> tuple[bytes, str] | None:
+) -> tuple[bytes, str, Optional[str]] | None:
     logger.info("Fetching LIMS report PDF for ID: %s", report_id)
     try:
         response = await _internal_client.request(
@@ -113,8 +128,9 @@ async def get_lims_report_pdf(
         )
         if response.status_code == 200:
             content_type = response.headers.get("content-type", "application/pdf")
-            logger.info("Successfully fetched LIMS report PDF for %s", report_id)
-            return response.content, content_type
+            filename = _extract_filename_from_disposition(response.headers.get("content-disposition"))
+            logger.info("Successfully fetched LIMS report PDF for %s (filename=%s)", report_id, filename)
+            return response.content, content_type, filename
 
         logger.error("LIMS report PDF fetch error: %s - %s", response.status_code, response.text)
         return None
@@ -123,7 +139,8 @@ async def get_lims_report_pdf(
         return None
 
 async def get_lims_analyte_history(mobile: str, patient_name: Optional[str] = None) -> dict | None:
-    logger.info("Fetching LIMS analyte history for mobile: %s, patient_name: %s", mobile, patient_name)
+    masked = _mask_mobile(mobile)
+    logger.info("Fetching LIMS analyte history for mobile: %s", masked)
     params = {"mobile": mobile}
     if patient_name:
         params["patientName"] = patient_name
@@ -137,10 +154,48 @@ async def get_lims_analyte_history(mobile: str, patient_name: Optional[str] = No
         )
         if response.status_code == 200:
             data = response.json()
-            logger.info("Successfully fetched LIMS analyte history for %s", mobile)
+            logger.info("Successfully fetched LIMS analyte history for %s", masked)
             return data
         logger.error("LIMS analyte history fetch error: %s - %s", response.status_code, response.text)
         return None
     except Exception as e:
         logger.error("LIMS analyte history connection error: %s", str(e))
+        return None
+
+
+async def get_lims_lab_info(org_id: int) -> dict | None:
+    logger.info("Fetching LIMS lab info for orgId=%s", org_id)
+    try:
+        response = await _internal_client.request(
+            method="GET",
+            path="/api/integration/phr/lab-info",
+            params={"orgId": org_id},
+            timeout_seconds=10.0,
+        )
+        if response.status_code == 200:
+            return response.json()
+        logger.error("LIMS lab info fetch error: %s - %s", response.status_code, response.text)
+        return None
+    except Exception as e:
+        logger.error("LIMS lab info connection error: %s", str(e))
+        return None
+
+
+async def submit_lims_walkin_checkin(payload: dict, mobile: str) -> dict | None:
+    masked = _mask_mobile(mobile)
+    logger.info("Submitting LIMS walk-in check-in for mobile=%s orgId=%s", masked, payload.get("organizationId"))
+    try:
+        response = await _internal_client.request(
+            method="POST",
+            path="/api/integration/phr/walkin-checkin",
+            json=payload,
+            timeout_seconds=12.0,
+            user_mobile=mobile,
+        )
+        if response.status_code == 200:
+            return response.json()
+        logger.error("LIMS walk-in check-in error: %s - %s", response.status_code, response.text)
+        return None
+    except Exception as e:
+        logger.error("LIMS walk-in check-in connection error: %s", str(e))
         return None

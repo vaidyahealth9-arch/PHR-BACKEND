@@ -219,6 +219,20 @@ async def test_get_analyte_trends(client: AsyncClient, db_session, authenticated
             updated_at=datetime.now(timezone.utc) - timedelta(days=i),
         )
         db_session.add(ocr)
+        db_session.add(
+            models.UploadedAnalyte(
+                record_id=record.id,
+                profile_id=authenticated_user["profile_id"],
+                analyte_name="Glucose",
+                value=str(110 + i * 5),
+                numeric_value=110 + i * 5,
+                unit="mg/dL",
+                reference_range="70 - 100",
+                status="high",
+                is_confirmed=True,
+                created_at=datetime.now(timezone.utc) - timedelta(days=i),
+            )
+        )
         await db_session.commit()
     
     # Get the first record to get trend data for

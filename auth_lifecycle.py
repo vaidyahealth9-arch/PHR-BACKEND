@@ -1,6 +1,11 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import json
+import logging
+import os
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -23,18 +28,70 @@ class OTPRecord:
 
 
 class AuthLifecycleManager:
-    def __init__(self, policy: OTPPolicy | None = None):
+    def __init__(self, policy: OTPPolicy | None = None, redis_url: str | None = None):
         self.policy = policy or OTPPolicy()
         self.otp_records: dict[str, OTPRecord] = {}
         self.revoked_token_jti: set[str] = set()
+        self._redis = None
+        url = (redis_url if redis_url is not None else os.getenv("REDIS_URL", "")).strip()
+        if url:
+            try:
+                import redis
+                self._redis = redis.from_url(url, decode_responses=True, socket_timeout=2.0)
+                logger.info("AuthLifecycleManager configured with Redis backend")
+            except Exception as exc:
+                logger.warning("Failed to initialize Redis client, using local/DB fallback: %s", exc)
+                self._redis = None
 
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
 
-    def _record(self, phone_number: str) -> OTPRecord:
+    def _otp_key(self, phone_number: str) -> str:
+        return f"phr:otp:{phone_number}"
+
+    def _jti_key(self, jti: str) -> str:
+        return f"phr:revoked_jti:{jti}"
+
+    def _load_record(self, phone_number: str) -> OTPRecord:
+        if self._redis is not None:
+            try:
+                raw = self._redis.get(self._otp_key(phone_number))
+                if raw:
+                    data = json.loads(raw)
+                    return OTPRecord(
+                        otp=data.get("otp"),
+                        expires_at=datetime.fromisoformat(data["expires_at"]) if data.get("expires_at") else None,
+                        sent_at=datetime.fromisoformat(data["sent_at"]) if data.get("sent_at") else None,
+                        send_timestamps=[datetime.fromisoformat(ts) for ts in data.get("send_timestamps", [])],
+                        failed_attempts=int(data.get("failed_attempts", 0)),
+                        locked_until=datetime.fromisoformat(data["locked_until"]) if data.get("locked_until") else None,
+                    )
+            except Exception as exc:
+                logger.warning("Redis OTP read failed, falling back to memory: %s", exc)
+
         if phone_number not in self.otp_records:
             self.otp_records[phone_number] = OTPRecord()
         return self.otp_records[phone_number]
+
+    def _save_record(self, phone_number: str, record: OTPRecord) -> None:
+        self.otp_records[phone_number] = record
+        if self._redis is not None:
+            try:
+                payload = {
+                    "otp": record.otp,
+                    "expires_at": record.expires_at.isoformat() if record.expires_at else None,
+                    "sent_at": record.sent_at.isoformat() if record.sent_at else None,
+                    "send_timestamps": [ts.isoformat() for ts in record.send_timestamps],
+                    "failed_attempts": record.failed_attempts,
+                    "locked_until": record.locked_until.isoformat() if record.locked_until else None,
+                }
+                ttl = max(3600, self.policy.otp_ttl_seconds, self.policy.verification_lock_minutes * 60)
+                self._redis.setex(self._otp_key(phone_number), ttl, json.dumps(payload))
+            except Exception as exc:
+                logger.warning("Redis OTP write failed: %s", exc)
+
+    def _record(self, phone_number: str) -> OTPRecord:
+        return self._load_record(phone_number)
 
     def can_send_otp(self, phone_number: str, now: datetime | None = None) -> tuple[bool, dict | None]:
         current = now or self._now()
@@ -79,6 +136,7 @@ class AuthLifecycleManager:
         record.send_timestamps.append(current)
         record.failed_attempts = 0
         record.locked_until = None
+        self._save_record(phone_number, record)
 
         return record
 
@@ -121,6 +179,7 @@ class AuthLifecycleManager:
 
             if record.failed_attempts >= self.policy.max_verify_attempts:
                 record.locked_until = current + timedelta(minutes=self.policy.verification_lock_minutes)
+                self._save_record(phone_number, record)
                 return (
                     False,
                     {
@@ -130,6 +189,7 @@ class AuthLifecycleManager:
                     },
                 )
 
+            self._save_record(phone_number, record)
             return (
                 False,
                 {
@@ -144,15 +204,31 @@ class AuthLifecycleManager:
         record.expires_at = None
         record.failed_attempts = 0
         record.locked_until = None
+        self._save_record(phone_number, record)
 
         return True, None
 
-    def revoke_token_jti(self, jti: str | None) -> None:
-        if jti:
-            self.revoked_token_jti.add(jti)
+    def revoke_token_jti(self, jti: str | None, ttl_seconds: int = 7 * 24 * 3600) -> None:
+        if not jti:
+            return
+        self.revoked_token_jti.add(jti)
+        if self._redis is not None:
+            try:
+                self._redis.setex(self._jti_key(jti), max(60, ttl_seconds), "1")
+            except Exception as exc:
+                logger.warning("Redis JTI revoke failed: %s", exc)
 
     def is_token_revoked(self, jti: str | None) -> bool:
-        return bool(jti and jti in self.revoked_token_jti)
+        if not jti:
+            return False
+        if jti in self.revoked_token_jti:
+            return True
+        if self._redis is not None:
+            try:
+                return bool(self._redis.exists(self._jti_key(jti)))
+            except Exception as exc:
+                logger.warning("Redis JTI lookup failed: %s", exc)
+        return False
 
     def reset(self) -> None:
         self.otp_records.clear()

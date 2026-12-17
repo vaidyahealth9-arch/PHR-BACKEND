@@ -17,15 +17,34 @@ class StoredFile:
     size_bytes: int
 
 
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _safe_extension(filename: str) -> str:
+    ext = Path(filename or "record").suffix.lower()
+    return ext if ext in ALLOWED_UPLOAD_EXTENSIONS else ""
+
+
 class LocalRecordStorage:
     def __init__(self, base_dir: str | None = None):
         default_dir = Path(__file__).resolve().parent / "uploads"
         self.base_dir = Path(base_dir or os.getenv("RECORD_UPLOAD_DIR", str(default_dir))).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
+    def _resolve_safe_path(self, relative_or_abs_path: str) -> Path | None:
+        if not relative_or_abs_path:
+            return None
+        candidate = Path(relative_or_abs_path)
+        target = candidate.resolve() if candidate.is_absolute() else (self.base_dir / candidate).resolve()
+        try:
+            target.relative_to(self.base_dir)
+        except ValueError:
+            return None
+        return target
+
     def save_upload(self, upload_file, owner_user_id: int, profile_id: int) -> StoredFile:
         original_name = upload_file.filename or "record"
-        extension = Path(original_name).suffix
+        extension = _safe_extension(original_name)
         stored_name = f"{owner_user_id}_{profile_id}_{uuid.uuid4().hex}{extension}"
 
         owner_dir = self.base_dir / str(owner_user_id) / str(profile_id)
@@ -45,6 +64,19 @@ class LocalRecordStorage:
             size_bytes=size,
         )
 
+    def read_upload(self, file_path: str) -> bytes | None:
+        target = self._resolve_safe_path(file_path)
+        if not target or not target.is_file():
+            return None
+        return target.read_bytes()
+
+    def delete_upload(self, file_path: str) -> bool:
+        target = self._resolve_safe_path(file_path)
+        if not target or not target.is_file():
+            return False
+        target.unlink()
+        return True
+
 
 class GCSRecordStorage:
     def __init__(self, bucket_name: str, prefix: str | None = None):
@@ -55,9 +87,15 @@ class GCSRecordStorage:
         self._client = storage.Client()
         self._bucket = self._client.bucket(bucket_name)
 
+    def _normalize_blob_key(self, file_path: str) -> str:
+        gs_prefix = f"gs://{self.bucket_name}/"
+        if file_path.startswith(gs_prefix):
+            return file_path[len(gs_prefix):]
+        return file_path.lstrip("/")
+
     def save_upload(self, upload_file, owner_user_id: int, profile_id: int) -> StoredFile:
         original_name = upload_file.filename or "record"
-        extension = Path(original_name).suffix
+        extension = _safe_extension(original_name)
         stored_name = f"{owner_user_id}_{profile_id}_{uuid.uuid4().hex}{extension}"
         blob_key = f"{self.prefix}/{owner_user_id}/{profile_id}/{stored_name}"
         blob = self._bucket.blob(blob_key)
@@ -78,6 +116,21 @@ class GCSRecordStorage:
             content_type=content_type,
             size_bytes=size,
         )
+
+    def read_upload(self, file_path: str) -> bytes | None:
+        blob_key = self._normalize_blob_key(file_path)
+        blob = self._bucket.blob(blob_key)
+        if not blob.exists():
+            return None
+        return blob.download_as_bytes()
+
+    def delete_upload(self, file_path: str) -> bool:
+        blob_key = self._normalize_blob_key(file_path)
+        blob = self._bucket.blob(blob_key)
+        if not blob.exists():
+            return False
+        blob.delete()
+        return True
 
 
 def build_record_storage():

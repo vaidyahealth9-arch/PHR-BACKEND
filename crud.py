@@ -558,7 +558,11 @@ async def create_uploaded_record(
 async def get_uploaded_record_if_accessible(db: Session, record_id: int, current_user: models.PhrUser):
     result = await db.execute(
         select(models.UploadedRecord)
-        .options(selectinload(models.UploadedRecord.profile), selectinload(models.UploadedRecord.ocr_result))
+        .options(
+            selectinload(models.UploadedRecord.profile),
+            selectinload(models.UploadedRecord.ocr_result),
+            selectinload(models.UploadedRecord.analytes),
+        )
         .where(models.UploadedRecord.id == record_id)
     )
     record = result.scalars().first()
@@ -579,19 +583,23 @@ async def delete_uploaded_record(db: Session, record: models.UploadedRecord):
 
 async def create_share_link(
     db: Session,
-    record_id: int,
+    record_id: Optional[int],
     owner_user_id: int,
     recipient_email: Optional[str] = None,
     access_duration_hours: int = 24,
+    lims_order_id: Optional[int] = None,
+    lims_owner_phone: Optional[str] = None,
 ) -> models.ShareLink:
     import secrets
 
     token = secrets.token_urlsafe(32)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     expires_at = now + timedelta(hours=access_duration_hours)
 
     share_link = models.ShareLink(
         record_id=record_id,
+        lims_order_id=lims_order_id,
+        lims_owner_phone=lims_owner_phone,
         owner_user_id=owner_user_id,
         token=token,
         recipient_email=recipient_email,
@@ -627,11 +635,22 @@ async def get_share_link_by_token(db: Session, token: str) -> Optional[models.Sh
     return link
 
 
-async def revoke_share_link(db: Session, record_id: int, token: str, owner_user_id: int) -> bool:
+async def revoke_share_link(
+    db: Session,
+    record_id: Optional[int],
+    token: str,
+    owner_user_id: int,
+    lims_order_id: Optional[int] = None,
+) -> bool:
+    target_filter = (
+        models.ShareLink.lims_order_id == lims_order_id
+        if lims_order_id is not None
+        else models.ShareLink.record_id == record_id
+    )
     result = await db.execute(
         select(models.ShareLink).where(
             models.ShareLink.token == token,
-            models.ShareLink.record_id == record_id,
+            target_filter,
             models.ShareLink.owner_user_id == owner_user_id,
         )
     )
@@ -645,10 +664,20 @@ async def revoke_share_link(db: Session, record_id: int, token: str, owner_user_
     return True
 
 
-async def list_share_links(db: Session, record_id: int, owner_user_id: int) -> list[models.ShareLink]:
+async def list_share_links(
+    db: Session,
+    record_id: Optional[int],
+    owner_user_id: int,
+    lims_order_id: Optional[int] = None,
+) -> list[models.ShareLink]:
+    target_filter = (
+        models.ShareLink.lims_order_id == lims_order_id
+        if lims_order_id is not None
+        else models.ShareLink.record_id == record_id
+    )
     result = await db.execute(
         select(models.ShareLink).where(
-            models.ShareLink.record_id == record_id,
+            target_filter,
             models.ShareLink.owner_user_id == owner_user_id,
         )
     )
@@ -656,7 +685,7 @@ async def list_share_links(db: Session, record_id: int, owner_user_id: int) -> l
 
 
 async def cleanup_expired_share_links(db: Session) -> int:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     result = await db.execute(
         select(models.ShareLink).where(
             models.ShareLink.expires_at < now,
@@ -680,43 +709,38 @@ async def generate_trend_data(
     analyte: str,
     days: int = 30,
 ) -> Optional[dict]:
-    start_date = datetime.now(timezone.utc) - timedelta(days=days)
+    start_date = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    analyte_lower = analyte.strip().lower()
 
     result = await db.execute(
-        select(models.UploadedRecord)
-        .options(selectinload(models.UploadedRecord.ocr_result))
+        select(models.UploadedAnalyte, models.UploadedRecord)
+        .join(models.UploadedRecord, models.UploadedAnalyte.record_id == models.UploadedRecord.id)
         .where(
             models.UploadedRecord.profile_id == profile_id,
             models.UploadedRecord.created_at >= start_date,
-            models.UploadedRecord.upload_status.in_(["uploaded", "ocr_completed", "tags_confirmed"]),
+            models.UploadedAnalyte.numeric_value.isnot(None),
         )
         .order_by(models.UploadedRecord.created_at.asc())
     )
-    records = result.scalars().all()
-
-    if not records:
-        return None
+    rows = result.all()
 
     trend_data = []
-    analyte_lower = analyte.lower()
-
-    for record in records:
-        ocr = record.ocr_result
-        if not ocr:
+    unit_val = None
+    ref_range_str = None
+    for analyte_row, record in rows:
+        if analyte_lower not in (analyte_row.analyte_name or "").lower():
             continue
-
-        combined_text = f"{record.title} {ocr.extracted_title or ''} {ocr.extracted_tags or ''} {ocr.confirmed_tags or ''}".lower()
-        if analyte_lower in combined_text:
-            # deterministic pseudo-value from record id for stable UI/tests
-            value = 90.0 + float((record.id * 7) % 60)
-            trend_data.append(
-                {
-                    "date": record.created_at.date(),
-                    "value": value,
-                    "unit": "mg/dL",
-                    "status": "normal" if 100 <= value <= 140 else "high" if value > 140 else "low",
-                }
-            )
+        val = float(analyte_row.numeric_value)
+        unit_val = unit_val or analyte_row.unit
+        ref_range_str = ref_range_str or analyte_row.reference_range
+        trend_data.append(
+            {
+                "date": (record.issued_date or record.created_at.date()),
+                "value": val,
+                "unit": analyte_row.unit or "",
+                "status": analyte_row.status or "normal",
+            }
+        )
 
     if not trend_data:
         return None
@@ -746,10 +770,60 @@ async def generate_trend_data(
             "trend_direction": trend_direction,
         },
         "reference_range": {
-            "low": 100.0,
-            "high": 140.0,
-            "unit": "mg/dL",
+            "raw": ref_range_str,
+            "unit": unit_val or "",
         },
+    }
+
+
+def build_lims_report_summary(record_id: int, lims_details: dict) -> dict:
+    """Build a report summary payload from LIMS report details."""
+    analytes = lims_details.get("analytes") or []
+    key_findings = []
+    for a in analytes:
+        color = str(a.get("statusColor") or a.get("status_color") or "").upper()
+        status_val = "high" if color == "RED" else ("low" if color == "AMBER" else "normal")
+        raw_result = a.get("result")
+        try:
+            parsed_val = float(raw_result) if raw_result is not None else raw_result
+        except (TypeError, ValueError):
+            parsed_val = raw_result
+        ref_range = str(a.get("referenceRange") or a.get("reference_range") or "").strip()
+        key_findings.append(
+            {
+                "analyte": a.get("name") or "Parameter",
+                "value": parsed_val,
+                "unit": a.get("unit") or "",
+                "status": status_val,
+                "clinical_note": (
+                    f"Reference range: {ref_range}" if ref_range else f"Status: {status_val}"
+                ),
+            }
+        )
+
+    lab_name = lims_details.get("labName") or "LIMS Laboratory"
+    created_at = str(lims_details.get("createdAt") or "")[:10] or "unknown date"
+    tests = lims_details.get("tests") or []
+    title = ", ".join(tests) if tests else f"Lab Report ({lims_details.get('localOrderValue') or record_id})"
+    abnormal_count = sum(1 for f in key_findings if f["status"] in {"high", "low"})
+    summary_text = (
+        f"This lab report from {lab_name} dated {created_at} "
+        f"contains {len(key_findings)} parameter(s)"
+        + (f", with {abnormal_count} outside the printed reference range." if abnormal_count else ".")
+    )
+    return {
+        "record_id": record_id,
+        "title": title,
+        "summary_text": summary_text,
+        "key_findings": key_findings,
+        "clinical_significance": (
+            "Please review these findings with your healthcare provider alongside the original report."
+        ),
+        "confidence": 1.0,
+        "disclaimer": (
+            "DISCLAIMER: This summary is automatically generated and should not be considered as medical advice. "
+            "Always consult a qualified healthcare professional for medical guidance."
+        ),
     }
 
 
@@ -759,7 +833,10 @@ async def generate_report_summary(
 ) -> Optional[dict]:
     result = await db.execute(
         select(models.UploadedRecord)
-        .options(selectinload(models.UploadedRecord.ocr_result))
+        .options(
+            selectinload(models.UploadedRecord.ocr_result),
+            selectinload(models.UploadedRecord.analytes),
+        )
         .where(models.UploadedRecord.id == record_id)
     )
     record = result.scalars().first()
@@ -768,36 +845,35 @@ async def generate_report_summary(
         return None
 
     ocr = record.ocr_result
-
     key_findings = []
-    if ocr.extracted_tags:
-        tags = [tag.strip() for tag in ocr.extracted_tags.split(",") if tag.strip()]
-        for tag in tags[:5]:
-            key_findings.append(
-                {
-                    "analyte": tag,
-                    "value": 128.5,
-                    "unit": "mg/dL",
-                    "status": "high",
-                    "clinical_note": f"{tag} is elevated, which may require monitoring.",
-                }
-            )
+    for a in (record.analytes or []):
+        key_findings.append(
+            {
+                "analyte": a.analyte_name,
+                "value": float(a.numeric_value) if a.numeric_value is not None else a.value,
+                "unit": a.unit or "",
+                "status": a.status or "normal",
+                "clinical_note": (
+                    f"Reference range: {a.reference_range}"
+                    if a.reference_range
+                    else f"Status: {a.status or 'normal'}"
+                ),
+            }
+        )
 
     record_type = ocr.extracted_record_type or record.record_type or "lab report"
     facility = ocr.extracted_source_facility or record.source_facility or "unknown facility"
     doctor = ocr.extracted_source_doctor or record.source_doctor or "doctor"
+    abnormal_count = sum(1 for f in key_findings if f["status"] in {"high", "low"})
 
     summary_text = (
         f"This {record_type} from {facility} dated {ocr.extracted_issued_date or record.issued_date or 'unknown date'} "
-        f"was reviewed by {doctor}. The key findings are listed below. "
-        "Some values are outside normal ranges and may require clinical attention."
+        f"({doctor}) contains {len(key_findings)} extracted parameter(s)"
+        + (f", with {abnormal_count} outside the printed reference range." if abnormal_count else ".")
     )
 
     clinical_significance = (
-        "The findings in this report suggest possible abnormalities in your health status. "
-        "Please consult with your healthcare provider for diagnosis and treatment recommendations. "
-        "The recommendations provided here are for informational purposes only and should not replace "
-        "professional medical advice."
+        "Please review these extracted findings with your healthcare provider alongside the original report."
     )
 
     return {
@@ -806,7 +882,7 @@ async def generate_report_summary(
         "summary_text": summary_text,
         "key_findings": key_findings,
         "clinical_significance": clinical_significance,
-        "confidence": 0.85,
+        "confidence": float(ocr.confidence) if ocr.confidence is not None else 0.85,
         "disclaimer": (
             "DISCLAIMER: This summary is automatically generated and should not be considered as medical advice. "
             "Always consult a qualified healthcare professional for medical guidance."
@@ -826,6 +902,48 @@ async def mark_ocr_processing(db: Session, record: models.UploadedRecord):
     return record
 
 
+async def _replace_record_analytes(
+    db: Session,
+    record: models.UploadedRecord,
+    analytes: list[dict],
+    *,
+    is_confirmed: bool,
+) -> None:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    existing_res = await db.execute(
+        select(models.UploadedAnalyte).where(models.UploadedAnalyte.record_id == record.id)
+    )
+    for old_row in existing_res.scalars().all():
+        await db.delete(old_row)
+
+    for item in analytes:
+        name = str(item.get("analyte_name") or "").strip()
+        val_str = str(item.get("value") or "").strip()
+        if not name or not val_str:
+            continue
+        num_val = item.get("numeric_value")
+        if num_val is None:
+            try:
+                num_val = float(val_str)
+            except (TypeError, ValueError):
+                num_val = None
+        db.add(
+            models.UploadedAnalyte(
+                record_id=record.id,
+                profile_id=record.profile_id,
+                analyte_name=name[:120],
+                test_name=(str(item.get("test_name") or "").strip()[:160] or None),
+                value=val_str[:64],
+                numeric_value=num_val,
+                unit=(str(item.get("unit") or "").strip()[:40] or None),
+                reference_range=(str(item.get("reference_range") or "").strip()[:120] or None),
+                status=str(item.get("status") or "normal")[:20],
+                is_confirmed=is_confirmed,
+                created_at=now,
+            )
+        )
+
+
 async def complete_ocr_extraction(
     db: Session,
     record: models.UploadedRecord,
@@ -838,6 +956,7 @@ async def complete_ocr_extraction(
     extracted_tags: list[str],
     confidence: float,
     raw_text: str,
+    analytes: list[dict] | None = None,
 ):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     created_ocr = None
@@ -866,9 +985,17 @@ async def complete_ocr_extraction(
     ocr_result.raw_text = raw_text
     ocr_result.updated_at = now
 
+    if analytes is not None:
+        await _replace_record_analytes(db, record, analytes, is_confirmed=False)
+
     await db.commit()
-    await db.refresh(record)
-    return record
+    refreshed = await db.execute(
+        select(models.UploadedRecord)
+        .options(selectinload(models.UploadedRecord.ocr_result), selectinload(models.UploadedRecord.analytes))
+        .where(models.UploadedRecord.id == record.id)
+        .execution_options(populate_existing=True)
+    )
+    return refreshed.scalars().first() or record
 
 
 async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: schemas.OCRConfirmRequest):
@@ -895,13 +1022,32 @@ async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: 
     ocr.confirmed_tags = ",".join(payload.confirmed_tags)
     ocr.updated_at = now
 
+    if payload.analytes is not None:
+        await _replace_record_analytes(
+            db,
+            record,
+            [a.model_dump() for a in payload.analytes],
+            is_confirmed=True,
+        )
+    else:
+        existing_analytes = await db.execute(
+            select(models.UploadedAnalyte).where(models.UploadedAnalyte.record_id == record.id)
+        )
+        for row in existing_analytes.scalars().all():
+            row.is_confirmed = True
+
     await db.commit()
-    await db.refresh(record)
-    return record
+    refreshed = await db.execute(
+        select(models.UploadedRecord)
+        .options(selectinload(models.UploadedRecord.ocr_result), selectinload(models.UploadedRecord.analytes))
+        .where(models.UploadedRecord.id == record.id)
+        .execution_options(populate_existing=True)
+    )
+    return refreshed.scalars().first() or record
 
 
 async def generate_access_code(db: Session, user_id: int) -> models.PhrAccessCode:
-    import random
+    import secrets
     import string
     
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -909,7 +1055,7 @@ async def generate_access_code(db: Session, user_id: int) -> models.PhrAccessCod
     
     chars = string.ascii_uppercase + string.digits
     while True:
-        code = "".join(random.choice(chars) for _ in range(6))
+        code = "".join(secrets.choice(chars) for _ in range(6))
         existing_res = await db.execute(
             select(models.PhrAccessCode).filter(
                 models.PhrAccessCode.code == code,

@@ -254,3 +254,71 @@ async def test_direct_otp_endpoints_disabled_in_production(client, monkeypatch):
     assert mock_fb_resp.json()["error"]["code"] == "INVALID_FIREBASE_TOKEN"
 
 
+@pytest.mark.asyncio
+async def test_set_and_reset_password_with_otp_verification(client, db_session):
+    phone = "9800122899"
+    await create_user(db_session, phone)
+
+    verify_response = await client.post(
+        "/api/v1/auth/verify-firebase-token",
+        json={"id_token": f"mock-firebase-token:{phone}"},
+    )
+    assert verify_response.status_code == 200
+    access_token = verify_response.json()["access_token"]
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    me_before = await client.get("/api/v1/auth/me", headers=headers)
+    assert me_before.status_code == 200
+    assert me_before.json()["has_password"] is False
+
+    # Add password after OTP verification
+    set_resp = await client.post(
+        "/api/v1/auth/set-password",
+        headers=headers,
+        json={
+            "password": "secret123",
+            "firebase_id_token": f"mock-firebase-token:{phone}",
+        },
+    )
+    assert set_resp.status_code == 200
+
+    me_after = await client.get("/api/v1/auth/me", headers=headers)
+    assert me_after.status_code == 200
+    assert me_after.json()["has_password"] is True
+
+    # Verify login works with the newly added password
+    login_resp = await client.post(
+        "/api/v1/auth/login-password",
+        json={"identifier": phone, "password": "secret123"},
+    )
+    assert login_resp.status_code == 200
+
+    # Reject mismatched phone OTP token
+    mismatch_resp = await client.post(
+        "/api/v1/auth/set-password",
+        headers=headers,
+        json={
+            "password": "newpass123",
+            "firebase_id_token": "mock-firebase-token:9999999999",
+        },
+    )
+    assert mismatch_resp.status_code == 403
+
+    # Reset password with matching OTP token
+    reset_resp = await client.post(
+        "/api/v1/auth/set-password",
+        headers=headers,
+        json={
+            "password": "newpass123",
+            "firebase_id_token": f"mock-firebase-token:{phone}",
+        },
+    )
+    assert reset_resp.status_code == 200
+
+    relogin_resp = await client.post(
+        "/api/v1/auth/login-password",
+        json={"identifier": phone, "password": "newpass123"},
+    )
+    assert relogin_resp.status_code == 200
+
+
