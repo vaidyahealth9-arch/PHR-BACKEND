@@ -168,21 +168,17 @@ async def startup_event():
         # Automatically create database tables in dev/test when Alembic is not used
         async with engine.begin() as conn:
             await conn.run_sync(models.Base.metadata.create_all)
-    # Ensure share_links supports LIMS report sharing on existing PostgreSQL databases
+    # Ensure all tables (including uploaded_analytes & ABHA) and schema updates exist on PostgreSQL
     if engine.dialect.name == "postgresql":
         from sqlalchemy import text
         async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: models.Base.metadata.create_all(sync_conn, checkfirst=True)
+            )
             await conn.execute(text("ALTER TABLE share_links ALTER COLUMN record_id DROP NOT NULL"))
             await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_order_id INTEGER"))
             await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_owner_phone VARCHAR(32)"))
             await conn.execute(text("ALTER TABLE uploaded_analytes ADD COLUMN IF NOT EXISTS test_name VARCHAR(160)"))
-            await conn.run_sync(
-                lambda sync_conn: models.Base.metadata.create_all(
-                    sync_conn,
-                    tables=[models.AbhaLink.__table__, models.AbhaConsent.__table__],
-                    checkfirst=True,
-                )
-            )
 
 
 # CORS Configuration - Allow frontend to make requests
