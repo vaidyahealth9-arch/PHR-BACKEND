@@ -99,6 +99,8 @@ class PasswordLoginRequest(BaseModel):
 
 class SetPasswordRequest(BaseModel):
     password: str
+    firebase_id_token: Optional[str] = None
+    current_password: Optional[str] = None
 
 
 
@@ -145,6 +147,7 @@ class Analyte(BaseModel):
     reference_range: str
     status_color: str
     method: str
+    test_name: Optional[str] = None
 
 
 class RecordDetails(BaseModel):
@@ -169,6 +172,16 @@ class UploadRecordResponse(BaseModel):
     ocr_status: str
 
 
+class ExtractedAnalyteSchema(BaseModel):
+    analyte_name: str
+    value: str
+    numeric_value: Optional[float] = None
+    unit: Optional[str] = None
+    reference_range: Optional[str] = None
+    status: str = "normal"
+    test_name: Optional[str] = None
+
+
 class OCRExtractionResponse(BaseModel):
     record_id: int
     status: str
@@ -178,6 +191,7 @@ class OCRExtractionResponse(BaseModel):
     extracted_source_facility: Optional[str] = None
     extracted_source_doctor: Optional[str] = None
     extracted_tags: list[str] = Field(default_factory=list)
+    analytes: list[ExtractedAnalyteSchema] = Field(default_factory=list)
     confidence: Optional[float] = None
     is_confirmed: bool = False
     confirmed_tags: list[str] = Field(default_factory=list)
@@ -190,6 +204,7 @@ class OCRConfirmRequest(BaseModel):
     source_facility: Optional[str] = None
     source_doctor: Optional[str] = None
     confirmed_tags: list[str] = Field(default_factory=list)
+    analytes: Optional[list[ExtractedAnalyteSchema]] = None
 
 
 class UserCreate(BaseModel):
@@ -246,6 +261,7 @@ class UserProfile(BaseModel):
     full_name: Optional[str] = None
     age: Optional[int] = None
     blood_group: Optional[str] = None
+    has_password: bool = False
 
 
 class UserProfileUpdateRequest(BaseModel):

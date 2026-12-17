@@ -209,6 +209,7 @@ class UploadedRecord(Base):
     profile = relationship("Profile")
     owner_user = relationship("PhrUser")
     ocr_result = relationship("OCRExtraction", back_populates="record", uselist=False, cascade="all, delete-orphan")
+    analytes = relationship("UploadedAnalyte", back_populates="record", cascade="all, delete-orphan")
 
 
 class OCRExtraction(Base):
@@ -232,10 +233,30 @@ class OCRExtraction(Base):
     record = relationship("UploadedRecord", back_populates="ocr_result")
 
 
+class UploadedAnalyte(Base):
+    __tablename__ = "uploaded_analytes"
+    id = Column(Integer, primary_key=True, index=True)
+    record_id = Column(Integer, ForeignKey("uploaded_records.id", ondelete="CASCADE"), nullable=False, index=True)
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    analyte_name = Column(String(120), nullable=False, index=True)
+    test_name = Column(String(160), nullable=True)
+    value = Column(String(64), nullable=False)
+    numeric_value = Column(Numeric, nullable=True)
+    unit = Column(String(40), nullable=True)
+    reference_range = Column(String(120), nullable=True)
+    status = Column(String(20), nullable=False, default="normal")
+    is_confirmed = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+    record = relationship("UploadedRecord", back_populates="analytes")
+
+
 class ShareLink(Base):
     __tablename__ = "share_links"
     id = Column(Integer, primary_key=True, index=True)
-    record_id = Column(Integer, ForeignKey("uploaded_records.id", ondelete="CASCADE"), nullable=False, index=True)
+    record_id = Column(Integer, ForeignKey("uploaded_records.id", ondelete="CASCADE"), nullable=True, index=True)
+    lims_order_id = Column(Integer, nullable=True, index=True)
+    lims_owner_phone = Column(String(32), nullable=True)
     owner_user_id = Column(Integer, ForeignKey("phr_users.id"), nullable=False, index=True)
     token = Column(String(255), unique=True, nullable=False, index=True)
     recipient_email = Column(String(255))
@@ -257,3 +278,40 @@ class PhrAccessCode(Base):
     is_used = Column(Boolean, default=False, nullable=False, index=True)
 
     user = relationship("PhrUser")
+
+
+class RevokedToken(Base):
+    __tablename__ = "revoked_tokens"
+    id = Column(Integer, primary_key=True, index=True)
+    jti = Column(String(128), unique=True, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=True, index=True)
+
+
+class AbhaLink(Base):
+    __tablename__ = "abha_links"
+    id = Column(Integer, primary_key=True, index=True)
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    owner_user_id = Column(Integer, ForeignKey("phr_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    abha_address = Column(String(100), nullable=False, index=True)
+    abha_number_masked = Column(String(32), nullable=True)
+    kyc_verified = Column(Boolean, default=True, nullable=False)
+    status = Column(String(20), default="linked", nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class AbhaConsent(Base):
+    __tablename__ = "abha_consents"
+    id = Column(Integer, primary_key=True, index=True)
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    owner_user_id = Column(Integer, ForeignKey("phr_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    consent_artefact_id = Column(String(64), unique=True, nullable=False, index=True)
+    hiu_name = Column(String(150), nullable=False)
+    purpose = Column(String(100), nullable=False)
+    hi_types = Column(String(255), nullable=False)
+    date_from = Column(String(32), nullable=False)
+    date_to = Column(String(32), nullable=False)
+    status = Column(String(20), default="granted", nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, nullable=False)
