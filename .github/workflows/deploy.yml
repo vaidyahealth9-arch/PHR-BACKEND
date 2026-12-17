@@ -117,6 +117,13 @@ jobs:
 
       - name: Deploy to Cloud Run
         run: |
+          # Clear APP_URL if previously bound as a Secret Manager ref so it can be set as a plain env var
+          gcloud run services update ${{ env.SERVICE_NAME }} \
+            --region=${{ env.REGION }} \
+            --project=${{ env.PROJECT_ID }} \
+            --remove-secrets=APP_URL \
+            --quiet || true
+
           gcloud run deploy ${{ env.SERVICE_NAME }} \
             --image=${{ env.IMAGE_DEPLOY }} \
             --region=${{ env.REGION }} \
