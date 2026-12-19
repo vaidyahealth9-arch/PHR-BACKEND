@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Literal, Optional, Dict, Any
+from typing import Literal, Optional, Dict, Any, List
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -311,6 +311,10 @@ class ProfileSummary(BaseModel):
     blood_group: Optional[str] = None
 
 
+class UserProfileWithProfiles(UserProfile):
+    profiles: List[ProfileSummary] = Field(default_factory=list)
+
+
 ALLOWED_RELATIONSHIPS = {
     "self",
     "spouse",
@@ -434,6 +438,7 @@ class KeyFinding(BaseModel):
     unit: str
     status: Literal["normal", "low", "high", "critical"]
     clinical_note: str
+    test_name: Optional[str] = None
 
 
 class ReportSummaryResponse(BaseModel):

@@ -186,7 +186,11 @@ def infer_source_doctor(raw_text: str | None) -> str | None:
     return f"Dr. {candidate}"
 
 
-def _extract_pdf_tables_and_text(file_bytes: bytes) -> tuple[str, list[list[list[str | None]]], str]:
+def _extract_pdf_tables_and_text(
+    file_bytes: bytes,
+    *,
+    enhanced: bool = False,
+) -> tuple[str, list[list[list[str | None]]], str]:
     try:
         import pdfplumber  # type: ignore
 
@@ -223,28 +227,33 @@ def _extract_pdf_tables_and_text(file_bytes: bytes) -> tuple[str, list[list[list
     try:
         import pypdfium2 as pdfium  # type: ignore
         import pytesseract  # type: ignore
-        from PIL import ImageOps  # type: ignore
 
         pdf_doc = pdfium.PdfDocument(file_bytes)
         chunks = []
         max_pages = min(len(pdf_doc), 10)
+        render_scale = 3.0 if enhanced else 2.0
         for idx in range(max_pages):
             page = pdf_doc[idx]
-            pil_image = page.render(scale=2.0).to_pil()
-            processed = ImageOps.autocontrast(pil_image.convert("L"))
-            text = pytesseract.image_to_string(processed) or ""
+            pil_image = page.render(scale=render_scale).to_pil()
+            if enhanced:
+                text, _ = _extract_image_text_from_pil_enhanced(pil_image, pytesseract)
+            else:
+                from PIL import ImageOps  # type: ignore
+
+                processed = ImageOps.autocontrast(pil_image.convert("L"))
+                text = pytesseract.image_to_string(processed) or ""
             if text.strip():
                 chunks.append(text)
         if chunks:
-            return "\n".join(chunks), [], "pypdfium2_pytesseract"
+            return "\n".join(chunks), [], "pypdfium2_pytesseract_enhanced" if enhanced else "pypdfium2_pytesseract"
     except Exception as exc:
         logger.warning("Scanned PDF OCR failed: %s", exc)
 
     return "", [], "none"
 
 
-def _extract_pdf_text_bytes(file_bytes: bytes) -> tuple[str, str]:
-    text, _, engine = _extract_pdf_tables_and_text(file_bytes)
+def _extract_pdf_text_bytes(file_bytes: bytes, *, enhanced: bool = False) -> tuple[str, str]:
+    text, _, engine = _extract_pdf_tables_and_text(file_bytes, enhanced=enhanced)
     return text, engine
 
 
@@ -259,12 +268,76 @@ def _preprocess_image_for_ocr(image: Any) -> Any:
     return ImageOps.autocontrast(img)
 
 
-def _extract_image_text_bytes(file_bytes: bytes) -> tuple[str, str]:
+def _build_enhanced_image_variants(image: Any) -> list[Any]:
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps  # type: ignore
+
+    base = ImageOps.exif_transpose(image).convert("L")
+    width, height = base.size
+    if min(width, height) < 1400 and min(width, height) > 0:
+        scale = 2 if min(width, height) >= 700 else 3
+        base = base.resize((width * scale, height * scale), Image.Resampling.LANCZOS)
+
+    # Variant 1: Autocontrast + sharpen + contrast boost
+    v1 = ImageEnhance.Contrast(ImageOps.autocontrast(base)).enhance(1.5).filter(ImageFilter.SHARPEN)
+
+    # Variant 2: Denoise + unsharp mask for blurry camera shots
+    v2 = (
+        ImageOps.autocontrast(base)
+        .filter(ImageFilter.MedianFilter(size=3))
+        .filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
+    )
+
+    # Variant 3: Binarized high-contrast threshold based on image mean luminance
+    hist = v1.histogram()
+    total_px = sum(hist) or 1
+    mean_val = sum(i * c for i, c in enumerate(hist)) / total_px
+    cutoff = max(90, min(185, int(mean_val * 0.92)))
+    v3 = v1.point(lambda p, c=cutoff: 255 if p > c else 0)
+
+    return [v1, v2, v3]
+
+
+def _score_ocr_pass(raw_text: str) -> tuple[int, int]:
+    if not raw_text or not raw_text.strip():
+        return (0, 0)
+    analytes = extract_analytes_from_text(raw_text)
+    alnum_count = sum(1 for ch in raw_text if ch.isalnum())
+    return (len(analytes), alnum_count)
+
+
+def _extract_image_text_from_pil_enhanced(image: Any, pytesseract: Any) -> tuple[str, str]:
+    variants = _build_enhanced_image_variants(image)
+    psm_configs = ("--oem 3 --psm 6", "--oem 3 --psm 4", "--oem 3 --psm 3")
+    best_text = ""
+    best_score = (0, 0)
+
+    for variant in variants:
+        for config in psm_configs:
+            try:
+                candidate = pytesseract.image_to_string(variant, config=config) or ""
+            except TypeError:
+                # Support simple test mocks that only accept (image)
+                candidate = pytesseract.image_to_string(variant) or ""
+            except Exception:
+                continue
+            score = _score_ocr_pass(candidate)
+            if score > best_score:
+                best_score = score
+                best_text = candidate
+
+    if best_text.strip():
+        return best_text, "pytesseract_enhanced"
+    return "", "none"
+
+
+def _extract_image_text_bytes(file_bytes: bytes, *, enhanced: bool = False) -> tuple[str, str]:
     try:
         from PIL import Image  # type: ignore
         import pytesseract  # type: ignore
 
         image = Image.open(io.BytesIO(file_bytes))
+        if enhanced:
+            return _extract_image_text_from_pil_enhanced(image, pytesseract)
         processed = _preprocess_image_for_ocr(image)
         text = pytesseract.image_to_string(processed) or ""
         if text.strip():
@@ -278,6 +351,7 @@ def extract_text_from_document(
     file_path: str = "",
     mime_type: str | None = None,
     file_bytes: bytes | None = None,
+    enhanced: bool = False,
 ) -> tuple[str, str]:
     data = file_bytes
     suffix = Path(file_path).suffix.lower() if file_path else ""
@@ -289,10 +363,10 @@ def extract_text_from_document(
 
     normalized_mime = (mime_type or "").lower()
     if normalized_mime == "application/pdf" or suffix == ".pdf":
-        return _extract_pdf_text_bytes(data)
+        return _extract_pdf_text_bytes(data, enhanced=enhanced)
 
     if normalized_mime.startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".webp"}:
-        return _extract_image_text_bytes(data)
+        return _extract_image_text_bytes(data, enhanced=enhanced)
 
     return "", "none"
 
@@ -593,6 +667,58 @@ def extract_analytes_from_text(raw_text: str) -> list[dict[str, Any]]:
     return analytes
 
 
+def _compute_extraction_confidence(
+    *,
+    raw_text: str,
+    analytes: list[dict[str, Any]],
+    extracted_issued_date: date | None,
+    extracted_source_facility: str | None,
+    extracted_source_doctor: str | None,
+    engine: str,
+) -> float:
+    stripped = (raw_text or "").strip()
+    if not stripped:
+        return 0.25
+
+    # Readability signal: penalize noisy/garbled OCR output with low alphanumeric ratio
+    alnum = sum(1 for ch in stripped if ch.isalnum())
+    non_ws = sum(1 for ch in stripped if not ch.isspace()) or 1
+    readability = min(1.0, (alnum / non_ws) / 0.78)
+
+    # Text volume signal (0.0 -> 0.25)
+    if len(stripped) < 80:
+        volume_score = 0.08
+    elif len(stripped) < 250:
+        volume_score = 0.16
+    else:
+        volume_score = 0.25
+
+    # Structured analyte completeness signal (0.0 -> 0.35)
+    if analytes:
+        complete_rows = sum(
+            1
+            for a in analytes
+            if a.get("numeric_value") is not None and (a.get("unit") or a.get("reference_range"))
+        )
+        completeness = complete_rows / len(analytes)
+        count_factor = min(1.0, len(analytes) / 4.0)
+        analyte_score = 0.15 + 0.20 * (0.5 * count_factor + 0.5 * completeness)
+    else:
+        analyte_score = 0.0
+
+    # Metadata signal (0.0 -> 0.15)
+    meta_hits = sum(
+        1 for val in (extracted_issued_date, extracted_source_facility, extracted_source_doctor) if val
+    )
+    meta_score = 0.05 * meta_hits
+
+    # Base engine reliability bonus (native PDF text is cleaner than camera OCR)
+    engine_base = 0.20 if engine in {"pdfplumber", "pypdf"} else 0.12
+
+    raw_score = (engine_base + volume_score + analyte_score + meta_score) * (0.55 + 0.45 * readability)
+    return round(max(0.20, min(0.98, raw_score)), 2)
+
+
 def build_ocr_artifacts(
     *,
     file_path: str = "",
@@ -601,6 +727,7 @@ def build_ocr_artifacts(
     title: str | None,
     declared_record_type: str | None,
     file_bytes: bytes | None = None,
+    enhanced: bool = False,
 ) -> dict[str, Any]:
     data = file_bytes
     if data is None and file_path:
@@ -612,9 +739,14 @@ def build_ocr_artifacts(
     suffix = Path(filename or file_path).suffix.lower()
     normalized_mime = (mime_type or "").lower()
     if data is not None and (normalized_mime == "application/pdf" or suffix == ".pdf"):
-        raw_text, tables, engine = _extract_pdf_tables_and_text(data)
+        raw_text, tables, engine = _extract_pdf_tables_and_text(data, enhanced=enhanced)
     else:
-        raw_text, engine = extract_text_from_document(file_path=file_path, mime_type=mime_type, file_bytes=data)
+        raw_text, engine = extract_text_from_document(
+            file_path=file_path,
+            mime_type=mime_type,
+            file_bytes=data,
+            enhanced=enhanced,
+        )
 
     table_analytes = extract_analytes_from_tables(tables)
     text_analytes = extract_analytes_from_text(raw_text)
@@ -629,14 +761,14 @@ def build_ocr_artifacts(
     extracted_source_doctor = infer_source_doctor(raw_text)
     extracted_tags = infer_tags_from_text(title, filename, raw_text)
 
-    if not raw_text.strip():
-        confidence = 0.35
-    elif len(raw_text) < 120:
-        confidence = 0.55
-    elif len(raw_text) < 500:
-        confidence = 0.72
-    else:
-        confidence = 0.88
+    confidence = _compute_extraction_confidence(
+        raw_text=raw_text,
+        analytes=analytes,
+        extracted_issued_date=extracted_issued_date,
+        extracted_source_facility=extracted_source_facility,
+        extracted_source_doctor=extracted_source_doctor,
+        engine=engine,
+    )
 
     return {
         "extracted_record_type": extracted_record_type,

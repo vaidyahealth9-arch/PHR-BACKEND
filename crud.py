@@ -1,5 +1,6 @@
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
+import logging
 from typing import Optional
 
 from sqlalchemy import and_, func
@@ -8,6 +9,8 @@ from sqlalchemy.orm import Session, selectinload
 
 import models
 import schemas
+
+logger = logging.getLogger(__name__)
 
 
 from passlib.hash import pbkdf2_sha256
@@ -331,6 +334,17 @@ async def ensure_primary_profile(db: Session, owner_user: models.PhrUser):
     return primary_profile
 
 
+async def list_owned_profiles(db: Session, current_user: models.PhrUser):
+    await ensure_primary_profile(db, current_user)
+
+    owned_result = await db.execute(
+        select(models.Profile)
+        .where(models.Profile.owner_user_id == current_user.id)
+        .order_by(models.Profile.is_primary.desc(), models.Profile.id.asc())
+    )
+    return list(owned_result.scalars().all())
+
+
 async def list_accessible_profiles(db: Session, current_user: models.PhrUser):
     await ensure_primary_profile(db, current_user)
 
@@ -581,6 +595,43 @@ async def delete_uploaded_record(db: Session, record: models.UploadedRecord):
     await db.commit()
 
 
+async def replace_uploaded_record_file(
+    db: Session,
+    record: models.UploadedRecord,
+    *,
+    file_name: str,
+    file_path: str,
+    mime_type: str,
+    file_size_bytes: int,
+):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    record.file_name = file_name
+    record.file_path = file_path
+    record.mime_type = mime_type
+    record.file_size_bytes = file_size_bytes
+    record.upload_status = "uploaded"
+    record.updated_at = now
+
+    if record.ocr_result:
+        record.ocr_result.status = "pending"
+        record.ocr_result.extracted_record_type = None
+        record.ocr_result.extracted_title = None
+        record.ocr_result.extracted_issued_date = None
+        record.ocr_result.extracted_source_facility = None
+        record.ocr_result.extracted_source_doctor = None
+        record.ocr_result.extracted_tags = None
+        record.ocr_result.confidence = None
+        record.ocr_result.raw_text = None
+        record.ocr_result.is_confirmed = False
+        record.ocr_result.confirmed_tags = None
+        record.ocr_result.updated_at = now
+
+    await _replace_record_analytes(db, record, [], is_confirmed=False)
+    await db.commit()
+    await db.refresh(record)
+    return record
+
+
 async def create_share_link(
     db: Session,
     record_id: Optional[int],
@@ -592,7 +643,7 @@ async def create_share_link(
 ) -> models.ShareLink:
     import secrets
 
-    token = secrets.token_urlsafe(32)
+    token = secrets.token_urlsafe(16)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     expires_at = now + timedelta(hours=access_duration_hours)
 
@@ -798,10 +849,11 @@ def build_lims_report_summary(record_id: int, lims_details: dict) -> dict:
                 "clinical_note": (
                     f"Reference range: {ref_range}" if ref_range else f"Status: {status_val}"
                 ),
+                "test_name": (str(a.get("testName") or a.get("test_name") or "").strip() or None),
             }
         )
 
-    lab_name = lims_details.get("labName") or "LIMS Laboratory"
+    lab_name = lims_details.get("labName") or "Lab"
     created_at = str(lims_details.get("createdAt") or "")[:10] or "unknown date"
     tests = lims_details.get("tests") or []
     title = ", ".join(tests) if tests else f"Lab Report ({lims_details.get('localOrderValue') or record_id})"
@@ -858,6 +910,7 @@ async def generate_report_summary(
                     if a.reference_range
                     else f"Status: {a.status or 'normal'}"
                 ),
+                "test_name": (str(a.test_name or "").strip() or None),
             }
         )
 
@@ -1022,6 +1075,56 @@ async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: 
     ocr.confirmed_tags = ",".join(payload.confirmed_tags)
     ocr.updated_at = now
 
+    # Measure pre- vs post-confirmation OCR accuracy for prompt observability
+    existing_analytes_res = await db.execute(
+        select(models.UploadedAnalyte).where(models.UploadedAnalyte.record_id == record.id)
+    )
+    previous_analytes = list(existing_analytes_res.scalars().all())
+    if payload.analytes is not None:
+        confirmed_map = {
+            a.analyte_name.strip().lower(): str(a.value).strip()
+            for a in payload.analytes
+            if a.analyte_name.strip()
+        }
+        extracted_map = {
+            (row.analyte_name or "").strip().lower(): str(row.value or "").strip()
+            for row in previous_analytes
+        }
+        matched_values = sum(
+            1 for name, val in extracted_map.items() if name in confirmed_map and confirmed_map[name] == val
+        )
+        edited_values = sum(
+            1 for name, val in extracted_map.items() if name in confirmed_map and confirmed_map[name] != val
+        )
+        removed_count = sum(1 for name in extracted_map if name not in confirmed_map)
+        added_count = sum(1 for name in confirmed_map if name not in extracted_map)
+    else:
+        matched_values = len(previous_analytes)
+        edited_values = 0
+        removed_count = 0
+        added_count = 0
+
+    meta_checks = {
+        "title_unchanged": (payload.title is None or payload.title == ocr.extracted_title),
+        "record_type_unchanged": (payload.record_type is None or payload.record_type == ocr.extracted_record_type),
+        "issued_date_unchanged": (payload.issued_date is None or payload.issued_date == ocr.extracted_issued_date),
+        "facility_unchanged": (
+            payload.source_facility is None or payload.source_facility == ocr.extracted_source_facility
+        ),
+        "doctor_unchanged": (payload.source_doctor is None or payload.source_doctor == ocr.extracted_source_doctor),
+    }
+    logger.info(
+        "OCR_CONFIRM_ACCURACY record_id=%s confidence=%s matched_analytes=%d edited_analytes=%d "
+        "removed_analytes=%d added_analytes=%d meta_unchanged=%s",
+        record.id,
+        float(ocr.confidence) if ocr.confidence is not None else None,
+        matched_values,
+        edited_values,
+        removed_count,
+        added_count,
+        meta_checks,
+    )
+
     if payload.analytes is not None:
         await _replace_record_analytes(
             db,
@@ -1030,10 +1133,7 @@ async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: 
             is_confirmed=True,
         )
     else:
-        existing_analytes = await db.execute(
-            select(models.UploadedAnalyte).where(models.UploadedAnalyte.record_id == record.id)
-        )
-        for row in existing_analytes.scalars().all():
+        for row in previous_analytes:
             row.is_confirmed = True
 
     await db.commit()
