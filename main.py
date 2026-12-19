@@ -8,7 +8,7 @@ import secrets
 import string
 import time
 import uuid
-from typing import Literal, Optional
+from typing import Literal, Optional, List
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
@@ -700,7 +700,23 @@ async def generate_user_access_code(
 
 
 
-@app.get("/api/v1/auth/users/by-access-code/{code}", response_model=schemas.UserProfile)
+def _to_profile_summaries(profiles: List[models.Profile]) -> List[schemas.ProfileSummary]:
+    return [
+        schemas.ProfileSummary(
+            id=str(p.id),
+            full_name=p.full_name,
+            relationship=(p.relationship_type or "other").lower(),
+            is_primary=bool(p.is_primary),
+            owner_user_id=p.owner_user_id,
+            date_of_birth=p.date_of_birth,
+            gender=p.gender,
+            blood_group=p.blood_group,
+        )
+        for p in profiles
+    ]
+
+
+@app.get("/api/v1/auth/users/by-access-code/{code}", response_model=schemas.UserProfileWithProfiles)
 async def get_user_by_access_code(
     request: Request,
     code: str,
@@ -718,10 +734,14 @@ async def get_user_by_access_code(
             detail={"code": "INVALID_OR_EXPIRED_CODE", "message": "Access code is invalid, expired, or already used for this mobile number."},
         )
 
+    base_profile = _to_user_profile_response(db_user)
+    owned_profiles = await crud.list_owned_profiles(db, db_user)
+    return schemas.UserProfileWithProfiles(
+        **base_profile.model_dump(),
+        profiles=_to_profile_summaries(owned_profiles),
+    )
 
-    return _to_user_profile_response(db_user)
-
-@app.get("/api/v1/auth/users/by-phone/{phone_number}", response_model=schemas.UserProfile)
+@app.get("/api/v1/auth/users/by-phone/{phone_number}", response_model=schemas.UserProfileWithProfiles)
 async def get_user_by_phone_number(
     request: Request,
     phone_number: str,
@@ -737,7 +757,12 @@ async def get_user_by_phone_number(
             detail={"code": "USER_NOT_FOUND", "message": "User not found with this phone number"},
         )
 
-    return _to_user_profile_response(db_user)
+    base_profile = _to_user_profile_response(db_user)
+    owned_profiles = await crud.list_owned_profiles(db, db_user)
+    return schemas.UserProfileWithProfiles(
+        **base_profile.model_dump(),
+        profiles=_to_profile_summaries(owned_profiles),
+    )
 
 
 async def _get_profile_by_id_or_primary(
@@ -1399,7 +1424,7 @@ async def read_records_by_profile(
                     order_id=_encode_lims_record_order_id(r["serviceRequestId"]),
                     display_id=r["localOrderValue"],
                     date=r["createdAt"],
-                    lab_name="LIMS Laboratory",
+                    lab_name=(r.get("labName") or "").strip() or "Lab",
                     status=r["status"],
                     test_names=r["tests"],
                     metadata=schemas.RecordMetadata(
@@ -1474,19 +1499,7 @@ async def read_records_by_profile(
     )
 
 
-@app.post("/api/v1/records/upload")
-async def upload_record(
-    profile_id: int = Form(...),
-    record_type: str = Form("lab_report"),
-    title: str | None = Form(None),
-    description: str | None = Form(None),
-    issued_date: str | None = Form(None),
-    source_facility: str | None = Form(None),
-    source_doctor: str | None = Form(None),
-    file: UploadFile = File(...),
-    current_user: models.PhrUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
+async def _validate_upload_file(file: UploadFile) -> None:
     allowed_types = {"application/pdf", "image/jpeg", "image/png", "image/jpg", "image/webp"}
     allowed_extensions = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
     max_upload_bytes = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(15 * 1024 * 1024)))
@@ -1531,6 +1544,22 @@ async def upload_record(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_FILE_CONTENT", "message": "File content does not match a valid PDF or image"},
         )
+
+
+@app.post("/api/v1/records/upload")
+async def upload_record(
+    profile_id: int = Form(...),
+    record_type: str = Form("lab_report"),
+    title: str | None = Form(None),
+    description: str | None = Form(None),
+    issued_date: str | None = Form(None),
+    source_facility: str | None = Form(None),
+    source_doctor: str | None = Form(None),
+    file: UploadFile = File(...),
+    current_user: models.PhrUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    await _validate_upload_file(file)
 
     profile = await crud.get_profile_if_accessible(db, profile_id, current_user)
     if not profile:
@@ -1577,6 +1606,63 @@ async def upload_record(
         upload_status=saved_record.upload_status,
         file_name=saved_record.file_name,
         file_size_bytes=saved_record.file_size_bytes,
+        ocr_status="pending",
+    )
+
+
+@app.put("/api/v1/records/{record_id}/file", response_model=schemas.UploadRecordResponse)
+async def replace_record_file(
+    record_id: int,
+    file: UploadFile = File(...),
+    current_user: models.PhrUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Replace the uploaded file on an existing record and reset OCR status for re-extraction."""
+    normalized_record_id = _normalize_uploaded_record_id(record_id)
+    record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "UPLOAD_RECORD_NOT_FOUND", "message": "Uploaded record not found"},
+        )
+
+    can_edit = await crud.can_edit_profile(db, record.profile, current_user)
+    if not can_edit:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "PROFILE_EDIT_FORBIDDEN", "message": "You are not allowed to update this record"},
+        )
+
+    await _validate_upload_file(file)
+
+    old_file_path = record.file_path
+    stored_file = await asyncio.to_thread(
+        record_storage.save_upload,
+        file,
+        owner_user_id=record.profile.owner_user_id,
+        profile_id=record.profile_id,
+    )
+    if old_file_path and old_file_path != stored_file.relative_path:
+        try:
+            await asyncio.to_thread(record_storage.delete_upload, old_file_path)
+        except Exception as exc:
+            logger.warning("Failed to delete old upload file %s: %s", old_file_path, exc)
+
+    updated = await crud.replace_uploaded_record_file(
+        db,
+        record,
+        file_name=stored_file.original_filename,
+        file_path=stored_file.relative_path,
+        mime_type=stored_file.content_type,
+        file_size_bytes=stored_file.size_bytes,
+    )
+
+    return schemas.UploadRecordResponse(
+        record_id=updated.id,
+        profile_id=updated.profile_id,
+        upload_status=updated.upload_status,
+        file_name=updated.file_name,
+        file_size_bytes=updated.file_size_bytes,
         ocr_status="pending",
     )
 
@@ -1652,7 +1738,7 @@ async def read_record_details(
                 order_id=record_id,
                 display_id=lims_details["localOrderValue"],
                 date=lims_details["createdAt"],
-                lab_name=lims_details.get("labName", "LIMS Laboratory"),
+                lab_name=lims_details.get("labName") or "Lab",
                 status=lims_details["status"],
                 test_names=lims_details.get("tests", []),
                 metadata=schemas.RecordMetadata(
@@ -1862,7 +1948,7 @@ async def download_report(
 # MVP scope keeps auth, profiles, records, OCR, and linked LIMS endpoints.
 
 
-async def _run_ocr_job(record_id: int) -> None:
+async def _run_ocr_job(record_id: int, *, enhanced: bool = False) -> None:
     async with SessionLocal() as bg_db:
         rec = None
         try:
@@ -1883,6 +1969,7 @@ async def _run_ocr_job(record_id: int) -> None:
                 title=rec.title,
                 declared_record_type=rec.record_type,
                 file_bytes=file_bytes,
+                enhanced=enhanced,
             )
             await crud.complete_ocr_extraction(
                 bg_db,
@@ -1912,6 +1999,7 @@ async def _run_ocr_job(record_id: int) -> None:
 async def extract_ocr(
     record_id: int,
     async_mode: bool = Query(default=False),
+    enhanced: bool = Query(default=False),
     current_user: models.PhrUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1932,7 +2020,7 @@ async def extract_ocr(
     await crud.mark_ocr_processing(db, record)
 
     if async_mode:
-        task = asyncio.create_task(_run_ocr_job(record.id))
+        task = asyncio.create_task(_run_ocr_job(record.id, enhanced=enhanced))
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
         return _to_ocr_response(record)
@@ -1946,6 +2034,7 @@ async def extract_ocr(
         title=record.title,
         declared_record_type=record.record_type,
         file_bytes=file_bytes,
+        enhanced=enhanced,
     )
 
     completed = await crud.complete_ocr_extraction(
@@ -2310,7 +2399,7 @@ def _build_lims_download_context(lims_details: dict, record_id: int) -> dict:
         )
 
     report_title = lims_details.get("localOrderValue") or f"Report {record_id}"
-    lab_name = lims_details.get("labName") or "LIMS Laboratory"
+    lab_name = lims_details.get("labName") or "Lab"
     patient_name = lims_details.get("patientName") or "Patient"
 
     return {
@@ -2662,7 +2751,7 @@ async def access_shared_report(
                 "title": summary["title"],
                 "record_type": "lab_report",
                 "issued_date": str(lims_details.get("createdAt") or "")[:10] or None,
-                "source_facility": lims_details.get("labName") or "LIMS Laboratory",
+                "source_facility": lims_details.get("labName") or "Lab",
                 "source_doctor": None,
             },
             "summary": summary,

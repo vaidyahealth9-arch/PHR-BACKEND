@@ -146,3 +146,50 @@ async def test_upload_rejects_invalid_file_type(client, db_session):
     )
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_FILE_TYPE"
+
+
+@pytest.mark.asyncio
+async def test_reupload_file_and_enhanced_recheck_flow(client, db_session):
+    user = await create_user(db_session, "8333000004")
+    token = build_access_token(user)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    profiles_response = await client.get("/api/v1/profiles", headers=headers)
+    profile_id = profiles_response.json()[0]["id"]
+
+    upload_response = await client.post(
+        "/api/v1/records/upload",
+        headers=headers,
+        data={"profile_id": str(profile_id), "record_type": "lab_report", "title": "Blurry Report"},
+        files={"file": ("blurry.pdf", io.BytesIO(b"%PDF-1.4\nblurry"), "application/pdf")},
+    )
+    assert upload_response.status_code == 200
+    record_id = upload_response.json()["record_id"]
+
+    first_extract = await client.post(f"/api/v1/ocr/extract/{record_id}", headers=headers)
+    assert first_extract.status_code == 200
+
+    # Re-check with enhanced=true on the same record
+    recheck_extract = await client.post(
+        f"/api/v1/ocr/extract/{record_id}",
+        headers=headers,
+        params={"enhanced": "true"},
+    )
+    assert recheck_extract.status_code == 200
+    assert recheck_extract.json()["status"] == "completed"
+
+    # Re-upload a clearer file in-place on the same record_id
+    reupload_response = await client.put(
+        f"/api/v1/records/{record_id}/file",
+        headers=headers,
+        files={"file": ("clearer-cbc.pdf", io.BytesIO(b"%PDF-1.4\nclearer"), "application/pdf")},
+    )
+    assert reupload_response.status_code == 200
+    reupload_payload = reupload_response.json()
+    assert reupload_payload["record_id"] == record_id
+    assert reupload_payload["file_name"] == "clearer-cbc.pdf"
+    assert reupload_payload["ocr_status"] == "pending"
+
+    second_extract = await client.post(f"/api/v1/ocr/extract/{record_id}", headers=headers)
+    assert second_extract.status_code == 200
+    assert second_extract.json()["status"] == "completed"
