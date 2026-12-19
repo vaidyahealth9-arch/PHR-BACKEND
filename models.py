@@ -32,7 +32,7 @@ class Patient(Base):
     date_of_birth = Column(Date, nullable=False)
     gender = Column(String)
     local_mrn_value = Column(String)
-    contact_phone = Column(String)
+    contact_phone = Column(String, index=True)
     contact_email = Column(String)
 
 
@@ -57,7 +57,7 @@ class PhrUser(Base):
     gender = Column(String(10))
     date_of_birth = Column(Date)
     contact_phone = Column(String(255), index=True)
-    contact_email = Column(String(255))
+    contact_email = Column(String(255), index=True)
     address_line1 = Column(String(512))
     address_line2 = Column(String(512))
     city = Column(String(100))
@@ -69,7 +69,7 @@ class PhrUser(Base):
     organization_id = Column(Integer)
     otp = Column(String(6))
     password_hash = Column(String(255), nullable=True)
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
 
     updated_at = Column(DateTime)
 
@@ -84,7 +84,7 @@ class Profile(Base):
     gender = Column(String(20))
     blood_group = Column(String(10))
     is_primary = Column(Boolean, default=False)
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
     updated_at = Column(DateTime)
 
     owner_user = relationship("PhrUser")
@@ -98,7 +98,7 @@ class ProfileCaregiver(Base):
     caregiver_user_id = Column(Integer, ForeignKey("phr_users.id"), nullable=False, index=True)
     can_view = Column(Boolean, default=True)
     can_edit = Column(Boolean, default=False)
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
 
     profile = relationship("Profile", back_populates="caregivers")
     caregiver_user = relationship("PhrUser")
@@ -107,7 +107,7 @@ class ProfileCaregiver(Base):
 class Encounter(Base):
     __tablename__ = "encounters"
     id = Column(Integer, primary_key=True, index=True)
-    patient_id = Column(Integer, ForeignKey("patients.id"), nullable=False)
+    patient_id = Column(Integer, ForeignKey("patients.id"), nullable=False, index=True)
     service_provider_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
     patient = relationship("Patient")
     organization = relationship("Organization")
@@ -117,9 +117,9 @@ class ServiceRequest(Base):
     __tablename__ = "service_requests"
     id = Column(Integer, primary_key=True, index=True)
     local_order_value = Column(String, index=True)
-    order_date = Column(DateTime, nullable=False)
+    order_date = Column(DateTime, nullable=False, index=True)
     status = Column(String, nullable=False)
-    patient_id = Column(Integer, ForeignKey("patients.id"), nullable=False)
+    patient_id = Column(Integer, ForeignKey("patients.id"), nullable=False, index=True)
     requester_id = Column(Integer, ForeignKey("practitioners.id"))
     encounter_id = Column(Integer, ForeignKey("encounters.id"), nullable=False)
 
@@ -173,7 +173,7 @@ class ReferenceRange(Base):
 class Observation(Base):
     __tablename__ = "observations"
     id = Column(Integer, primary_key=True, index=True)
-    service_request_id = Column(Integer, ForeignKey("service_requests.id"), nullable=False)
+    service_request_id = Column(Integer, ForeignKey("service_requests.id"), nullable=False, index=True)
     analyte_id = Column(Integer, ForeignKey("test_analytes.id"), nullable=False)
     value_numeric = Column(Numeric)
     value_string = Column(String)
@@ -203,7 +203,7 @@ class UploadedRecord(Base):
     mime_type = Column(String(120), nullable=False)
     file_size_bytes = Column(Integer, nullable=False)
     upload_status = Column(String(40), nullable=False, default="uploaded")
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
     updated_at = Column(DateTime)
 
     profile = relationship("Profile")
@@ -227,7 +227,7 @@ class OCRExtraction(Base):
     raw_text = Column(Text)
     is_confirmed = Column(Boolean, default=False)
     confirmed_tags = Column(String(500))
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
     updated_at = Column(DateTime)
 
     record = relationship("UploadedRecord", back_populates="ocr_result")
@@ -261,7 +261,7 @@ class ShareLink(Base):
     token = Column(String(255), unique=True, nullable=False, index=True)
     recipient_email = Column(String(255))
     access_duration_hours = Column(Integer, default=24)
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
     expires_at = Column(DateTime, index=True)
     is_revoked = Column(Boolean, default=False, index=True)
 
@@ -286,32 +286,3 @@ class RevokedToken(Base):
     jti = Column(String(128), unique=True, nullable=False, index=True)
     revoked_at = Column(DateTime, nullable=False)
     expires_at = Column(DateTime, nullable=True, index=True)
-
-
-class AbhaLink(Base):
-    __tablename__ = "abha_links"
-    id = Column(Integer, primary_key=True, index=True)
-    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
-    owner_user_id = Column(Integer, ForeignKey("phr_users.id", ondelete="CASCADE"), nullable=False, index=True)
-    abha_address = Column(String(100), nullable=False, index=True)
-    abha_number_masked = Column(String(32), nullable=True)
-    kyc_verified = Column(Boolean, default=True, nullable=False)
-    status = Column(String(20), default="linked", nullable=False)
-    created_at = Column(DateTime, nullable=False)
-    updated_at = Column(DateTime, nullable=False)
-
-
-class AbhaConsent(Base):
-    __tablename__ = "abha_consents"
-    id = Column(Integer, primary_key=True, index=True)
-    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
-    owner_user_id = Column(Integer, ForeignKey("phr_users.id", ondelete="CASCADE"), nullable=False, index=True)
-    consent_artefact_id = Column(String(64), unique=True, nullable=False, index=True)
-    hiu_name = Column(String(150), nullable=False)
-    purpose = Column(String(100), nullable=False)
-    hi_types = Column(String(255), nullable=False)
-    date_from = Column(String(32), nullable=False)
-    date_to = Column(String(32), nullable=False)
-    status = Column(String(20), default="granted", nullable=False, index=True)
-    expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, nullable=False)

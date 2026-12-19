@@ -1,4 +1,9 @@
+import os
 from collections.abc import AsyncGenerator
+
+os.environ.setdefault("ENVIRONMENT", "testing")
+os.environ.setdefault("DISABLE_RATE_LIMITING", "true")
+os.environ.setdefault("ALLOW_MOCK_FIREBASE_AUTH", "true")
 
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
