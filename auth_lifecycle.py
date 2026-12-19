@@ -28,10 +28,14 @@ class OTPRecord:
 
 
 class AuthLifecycleManager:
+    _MAX_LOCAL_ENTRIES = 10_000
+
     def __init__(self, policy: OTPPolicy | None = None, redis_url: str | None = None):
         self.policy = policy or OTPPolicy()
         self.otp_records: dict[str, OTPRecord] = {}
+        self._otp_evict_at: dict[str, float] = {}
         self.revoked_token_jti: set[str] = set()
+        self._jti_evict_at: dict[str, float] = {}
         self._redis = None
         url = (redis_url if redis_url is not None else os.getenv("REDIS_URL", "")).strip()
         if url:
@@ -73,8 +77,30 @@ class AuthLifecycleManager:
             self.otp_records[phone_number] = OTPRecord()
         return self.otp_records[phone_number]
 
+    def _prune_local_caches(self) -> None:
+        now_ts = self._now().timestamp()
+        expired_phones = [k for k, exp in self._otp_evict_at.items() if exp <= now_ts]
+        for k in expired_phones:
+            self._otp_evict_at.pop(k, None)
+            self.otp_records.pop(k, None)
+        expired_jtis = [k for k, exp in self._jti_evict_at.items() if exp <= now_ts]
+        for k in expired_jtis:
+            self._jti_evict_at.pop(k, None)
+            self.revoked_token_jti.discard(k)
+        # Hard cap to avoid unbounded memory growth under spikes
+        if len(self.otp_records) > self._MAX_LOCAL_ENTRIES:
+            oldest = sorted(self._otp_evict_at.items(), key=lambda x: x[1])[: len(self.otp_records) - self._MAX_LOCAL_ENTRIES]
+            for k, _ in oldest:
+                self._otp_evict_at.pop(k, None)
+                self.otp_records.pop(k, None)
+        if len(self.revoked_token_jti) > self._MAX_LOCAL_ENTRIES:
+            oldest = sorted(self._jti_evict_at.items(), key=lambda x: x[1])[: len(self.revoked_token_jti) - self._MAX_LOCAL_ENTRIES]
+            for k, _ in oldest:
+                self._jti_evict_at.pop(k, None)
+                self.revoked_token_jti.discard(k)
+
     def _save_record(self, phone_number: str, record: OTPRecord) -> None:
-        self.otp_records[phone_number] = record
+        ttl = max(3600, self.policy.otp_ttl_seconds, self.policy.verification_lock_minutes * 60)
         if self._redis is not None:
             try:
                 payload = {
@@ -85,10 +111,13 @@ class AuthLifecycleManager:
                     "failed_attempts": record.failed_attempts,
                     "locked_until": record.locked_until.isoformat() if record.locked_until else None,
                 }
-                ttl = max(3600, self.policy.otp_ttl_seconds, self.policy.verification_lock_minutes * 60)
                 self._redis.setex(self._otp_key(phone_number), ttl, json.dumps(payload))
+                return
             except Exception as exc:
-                logger.warning("Redis OTP write failed: %s", exc)
+                logger.warning("Redis OTP write failed, falling back to memory: %s", exc)
+        self._prune_local_caches()
+        self.otp_records[phone_number] = record
+        self._otp_evict_at[phone_number] = self._now().timestamp() + ttl
 
     def _record(self, phone_number: str) -> OTPRecord:
         return self._load_record(phone_number)
@@ -211,16 +240,21 @@ class AuthLifecycleManager:
     def revoke_token_jti(self, jti: str | None, ttl_seconds: int = 7 * 24 * 3600) -> None:
         if not jti:
             return
-        self.revoked_token_jti.add(jti)
+        ttl = max(60, ttl_seconds)
         if self._redis is not None:
             try:
-                self._redis.setex(self._jti_key(jti), max(60, ttl_seconds), "1")
+                self._redis.setex(self._jti_key(jti), ttl, "1")
+                return
             except Exception as exc:
-                logger.warning("Redis JTI revoke failed: %s", exc)
+                logger.warning("Redis JTI revoke failed, falling back to memory: %s", exc)
+        self._prune_local_caches()
+        self.revoked_token_jti.add(jti)
+        self._jti_evict_at[jti] = self._now().timestamp() + ttl
 
     def is_token_revoked(self, jti: str | None) -> bool:
         if not jti:
             return False
+        self._prune_local_caches()
         if jti in self.revoked_token_jti:
             return True
         if self._redis is not None:
@@ -232,4 +266,6 @@ class AuthLifecycleManager:
 
     def reset(self) -> None:
         self.otp_records.clear()
+        self._otp_evict_at.clear()
         self.revoked_token_jti.clear()
+        self._jti_evict_at.clear()

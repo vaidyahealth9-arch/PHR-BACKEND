@@ -1049,50 +1049,56 @@ async def confirm_ocr_tags(db: Session, record: models.UploadedRecord, payload: 
 async def generate_access_code(db: Session, user_id: int) -> models.PhrAccessCode:
     import secrets
     import string
-    
+    from sqlalchemy import update
+    from sqlalchemy.exc import IntegrityError
+
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     expires_at = now + timedelta(minutes=5)
-    
     chars = string.ascii_uppercase + string.digits
-    while True:
+
+    for _ in range(10):
         code = "".join(secrets.choice(chars) for _ in range(6))
         existing_res = await db.execute(
-            select(models.PhrAccessCode).filter(
-                models.PhrAccessCode.code == code,
-                models.PhrAccessCode.expires_at > now,
-                models.PhrAccessCode.is_used == False
-            )
+            select(models.PhrAccessCode.id).filter(models.PhrAccessCode.code == code)
         )
-        if not existing_res.scalars().first():
-            break
-            
-    db_code = models.PhrAccessCode(
-        code=code,
-        user_id=user_id,
-        expires_at=expires_at,
-        is_used=False
-    )
-    db.add(db_code)
-    await db.commit()
-    await db.refresh(db_code)
-    return db_code
+        if existing_res.scalars().first() is not None:
+            continue
+
+        db_code = models.PhrAccessCode(
+            code=code,
+            user_id=user_id,
+            expires_at=expires_at,
+            is_used=False,
+        )
+        db.add(db_code)
+        try:
+            await db.commit()
+            await db.refresh(db_code)
+            return db_code
+        except IntegrityError:
+            await db.rollback()
+            continue
+
+    raise RuntimeError("Failed to generate a unique access code after multiple attempts")
 
 
 async def validate_and_use_access_code(db: Session, code: str, mobile: str) -> Optional[models.PhrUser]:
+    from sqlalchemy import update
+
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     upper_code = code.strip().upper()
-    
+
     result = await db.execute(
         select(models.PhrAccessCode).filter(
             models.PhrAccessCode.code == upper_code,
             models.PhrAccessCode.expires_at > now,
-            models.PhrAccessCode.is_used == False
+            models.PhrAccessCode.is_used == False,
         ).options(selectinload(models.PhrAccessCode.user))
     )
     access_code = result.scalars().first()
     if not access_code or not access_code.user:
         return None
-        
+
     # Validate the mobile number matches the user's phone number
     def normalize_phone(val: str | None) -> str | None:
         if not val:
@@ -1104,11 +1110,24 @@ async def validate_and_use_access_code(db: Session, code: str, mobile: str) -> O
 
     expected_mobile = normalize_phone(mobile)
     user_mobile = normalize_phone(access_code.user.contact_phone)
-    
+
     if not expected_mobile or expected_mobile != user_mobile:
         return None
 
-    access_code.is_used = True
+    # Atomic single-use claim to prevent concurrent double-redemption.
+    claim = await db.execute(
+        update(models.PhrAccessCode)
+        .where(
+            models.PhrAccessCode.id == access_code.id,
+            models.PhrAccessCode.is_used == False,
+            models.PhrAccessCode.expires_at > now,
+        )
+        .values(is_used=True)
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        return None
+
     await db.commit()
     return access_code.user
 

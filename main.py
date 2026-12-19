@@ -1,5 +1,6 @@
 import asyncio
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import hmac
 import logging
 import os
 import re
@@ -34,115 +35,24 @@ from auth_lifecycle import AuthLifecycleManager, OTPPolicy
 from database import SessionLocal, engine, get_db
 from record_storage import build_record_storage
 from firebase_service import verify_firebase_id_token
-from routers.abha import router as abha_router
+from middleware.security import rate_limit_middleware, security_headers_middleware
 from routers.checkin import router as checkin_router
+from routers.health import router as health_router, APP_STARTED_AT
+from services.internal_auth import (
+    authorize_internal_request as _authorize_internal_request,
+    get_allowed_internal_service_accounts as _get_allowed_internal_service_accounts,
+    is_internal_cloud_auth_enabled as _is_internal_cloud_auth_enabled,
+    is_production as _is_production,
+    mask_phone as _mask_phone,
+    normalize_mobile as _normalize_mobile,
+)
+
+_pdf_semaphore = asyncio.Semaphore(max(1, int(os.getenv("PDF_MAX_CONCURRENCY", "2"))))
+_background_tasks: set[asyncio.Task] = set()
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-def _mask_phone(value: str | None) -> str:
-    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
-    if len(digits) <= 4:
-        return "****"
-    return f"***{digits[-4:]}"
-
-
-def _normalize_mobile(value: str | None) -> str | None:
-    if not value:
-        return None
-    digits = "".join(ch for ch in str(value) if ch.isdigit())
-    if not digits:
-        return None
-    return digits[-10:] if len(digits) >= 10 else digits
-
-
-def _is_production() -> bool:
-    return os.getenv("ENVIRONMENT", "development").strip().lower() in {"prod", "production"}
-
-
-def _is_internal_cloud_auth_enabled() -> bool:
-    auth_mode = os.getenv("INTERNAL_AUTH_MODE", "auto").strip().lower()
-    if auth_mode == "oidc":
-        return True
-    if auth_mode == "local":
-        return False
-    return _is_production()
-
-
-def _get_allowed_internal_service_accounts() -> set[str]:
-    raw = os.getenv("INTERNAL_ALLOWED_SERVICE_ACCOUNTS", "")
-    return {email.strip().lower() for email in raw.split(",") if email.strip()}
-
-
-def _authorize_internal_request(request: Request, target_mobile: str | None = None) -> None:
-    # Compliance guard: caller must declare the user mobile and it must match the requested patient mobile.
-    expected_mobile = _normalize_mobile(target_mobile)
-    caller_mobile = _normalize_mobile(request.headers.get("X-User-Mobile"))
-    if expected_mobile and caller_mobile != expected_mobile:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "INTERNAL_PATIENT_SCOPE_VIOLATION",
-                "message": "Caller is not authorized for the requested patient scope",
-            },
-        )
-
-    if _is_internal_cloud_auth_enabled():
-        auth_header = request.headers.get("Authorization", "")
-        if not auth_header.startswith("Bearer "):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={"code": "INTERNAL_AUTH_MISSING", "message": "Missing bearer token"},
-            )
-
-        token = auth_header.split(" ", 1)[1].strip()
-        audience = (
-            os.getenv("PHR_SERVICE_URL_CLOUD")
-            or os.getenv("PHR_SERVICE_URL")
-            or str(request.base_url).rstrip("/")
-        )
-        try:
-            payload = google_id_token.verify_oauth2_token(
-                token,
-                google_requests.Request(),
-                audience=audience,
-            )
-        except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={"code": "INTERNAL_AUTH_INVALID", "message": "Invalid service token"},
-            )
-
-        caller_email = str(payload.get("email") or "").strip().lower()
-        allowed_accounts = _get_allowed_internal_service_accounts()
-        if allowed_accounts and caller_email not in allowed_accounts:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "code": "INTERNAL_CALLER_NOT_ALLOWED",
-                    "message": "Calling service account is not authorized",
-                },
-            )
-        return
-
-    expected_secret = os.getenv("INTERNAL_SECRET_KEY", "").strip()
-    if not expected_secret:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={
-                "code": "INTERNAL_AUTH_NOT_CONFIGURED",
-                "message": "INTERNAL_SECRET_KEY is not configured",
-            },
-        )
-
-    provided_secret = request.headers.get("X-Internal-Secret", "").strip()
-    if provided_secret != expected_secret:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "INTERNAL_AUTH_INVALID", "message": "Invalid internal secret"},
-        )
 
 
 def _get_cors_origins() -> list[str]:
@@ -155,30 +65,29 @@ def _get_cors_origins() -> list[str]:
 record_storage = build_record_storage()
 
 app = FastAPI(title="PHR Backend API", version="1.0")
-app.include_router(abha_router)
+app.include_router(health_router)
 app.include_router(checkin_router)
-APP_STARTED_AT = datetime.now(timezone.utc)
+app.middleware("http")(security_headers_middleware)
+app.middleware("http")(rate_limit_middleware)
 
 
 @app.on_event("startup")
 async def startup_event():
     env = os.getenv("ENVIRONMENT", "development").lower()
-    auto_create = os.getenv("AUTO_CREATE_TABLES", "true" if env in {"development", "dev", "testing", "test"} else "false").lower() == "true"
+    auto_create = os.getenv(
+        "AUTO_CREATE_TABLES",
+        "true" if env in {"development", "dev", "testing", "test"} else "false",
+    ).lower() == "true"
     if auto_create:
-        # Automatically create database tables in dev/test when Alembic is not used
+        # Automatically create database tables in dev/test when Alembic is not used.
+        # Production schema changes must be applied via `alembic upgrade head` pre-deploy.
         async with engine.begin() as conn:
             await conn.run_sync(models.Base.metadata.create_all)
-    # Ensure all tables (including uploaded_analytes & ABHA) and schema updates exist on PostgreSQL
-    if engine.dialect.name == "postgresql":
-        from sqlalchemy import text
-        async with engine.begin() as conn:
-            await conn.run_sync(
-                lambda sync_conn: models.Base.metadata.create_all(sync_conn, checkfirst=True)
-            )
-            await conn.execute(text("ALTER TABLE share_links ALTER COLUMN record_id DROP NOT NULL"))
-            await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_order_id INTEGER"))
-            await conn.execute(text("ALTER TABLE share_links ADD COLUMN IF NOT EXISTS lims_owner_phone VARCHAR(32)"))
-            await conn.execute(text("ALTER TABLE uploaded_analytes ADD COLUMN IF NOT EXISTS test_name VARCHAR(160)"))
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    await lims_client.close_lims_client()
 
 
 # CORS Configuration - Allow frontend to make requests
@@ -314,119 +223,6 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
-# Dependency
-@app.get("/")
-def read_root():
-    return {"message": "Welcome to the PHR Backend Service"}
-
-
-@app.get("/health")
-async def health() -> dict:
-    """
-    Basic liveness probe: confirms service is running.
-    Used by container orchestrators to detect process crashes.
-    """
-    return {
-        "status": "ok",
-        "service": "phr-backend",
-        "version": app.version,
-        "environment": os.getenv("ENVIRONMENT", "development"),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-@app.get("/live")
-async def liveness() -> dict:
-    """
-    Kubernetes liveness probe: confirms app is responsive.
-    Restart container if this fails.
-    """
-    uptime_seconds = int((datetime.now(timezone.utc) - APP_STARTED_AT).total_seconds())
-    return {
-        "status": "alive",
-        "uptime_seconds": max(0, uptime_seconds),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-@app.get("/ready")
-async def readiness(db: Session = Depends(get_db)) -> dict:
-    """
-    Kubernetes readiness probe: confirms dependencies are available.
-    Remove from load balancer if this fails.
-    Checks: API connectivity, database responsiveness, GCS access, schema migrations.
-    """
-    started = time.perf_counter()
-    components = {
-        "api": {"status": "ok"},
-        "database": {"status": "error", "reason": "not checked"},
-        "gcs": {"status": "not_configured"},
-        "schema_version": None,
-    }
-    
-    # Check database connectivity
-    try:
-        await db.execute(select(1))
-        db_latency_ms = int((time.perf_counter() - started) * 1000)
-        components["database"] = {
-            "status": "ok",
-            "latency_ms": max(0, db_latency_ms),
-        }
-    except Exception as e:
-        components["database"] = {
-            "status": "error",
-            "reason": str(e)[:100],
-        }
-    
-    # Check GCS access (if configured)
-    storage_backend = os.getenv("RECORD_STORAGE_BACKEND", "local").strip().lower()
-    gcs_bucket = os.getenv("GCS_BUCKET_NAME", "").strip()
-    if storage_backend == "gcs" or gcs_bucket:
-        try:
-            def _check_gcs():
-                from google.cloud import storage
-                client = storage.Client()
-                _ = list(client.list_buckets(max_results=1))
-
-            await asyncio.to_thread(_check_gcs)
-            components["gcs"] = {
-                "status": "ok",
-                "bucket": gcs_bucket or "unknown",
-            }
-        except Exception:
-            components["gcs"] = {
-                "status": "error",
-                "reason": "GCS connectivity check failed",
-            }
-    
-    # Check schema version (if applicable)
-    try:
-        from sqlalchemy import text
-        version_res = await db.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
-        row = version_res.first()
-        components["schema_version"] = row[0] if row else "current"
-    except Exception:
-        try:
-            await db.execute(select(1))
-            components["schema_version"] = "current"
-        except Exception:
-            components["schema_version"] = "unknown"
-    
-    overall_status = "ready" if all(
-        c.get("status") in ["ok", "not_configured"] 
-        for c in components.values() 
-        if isinstance(c, dict)
-    ) else "not_ready"
-    
-    payload = {
-        "status": overall_status,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "components": components,
-    }
-    if overall_status != "ready":
-        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
-    return payload
-
 
 @app.post("/api/v1/auth/signup", response_model=schemas.UserProfile)
 async def signup(user: schemas.UserCreate, db: Session = Depends(get_db)):
@@ -519,8 +315,10 @@ async def send_otp(request: schemas.SendOTPRequest, db: Session = Depends(get_db
 
 
 def _extract_verified_phone_from_firebase_token(id_token: str) -> str:
-    """Verify a Firebase ID token (or dev/test mock token) and return the normalized phone number."""
-    if (os.getenv("ENVIRONMENT", "development") in ["development", "testing"]) and id_token.startswith("mock-firebase-token:"):
+    """Verify a Firebase ID token (or explicitly enabled dev/test mock token) and return normalized phone."""
+    env = os.getenv("ENVIRONMENT", "development").strip().lower()
+    allow_mock = os.getenv("ALLOW_MOCK_FIREBASE_AUTH", "false").strip().lower() == "true"
+    if allow_mock and env in {"development", "dev", "testing", "test"} and id_token.startswith("mock-firebase-token:"):
         parts = id_token.split(":")
         phone = parts[1] if len(parts) > 1 else "9800122899"
         decoded_token = {"phone_number": f"+91{phone}"}
@@ -654,8 +452,8 @@ async def _is_jti_revoked(db: Session, jti: str | None) -> bool:
         if res.scalar_one_or_none() is not None:
             auth_lifecycle.revoke_token_jti(jti)
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("JTI revocation DB lookup failed for jti=%s: %s", jti, exc)
     return False
 
 
@@ -910,8 +708,8 @@ async def get_user_by_access_code(
     db: Session = Depends(get_db),
 ):
     """Internal endpoint for LIMS to fetch user profile details using a validated access code."""
-    # Authorize internal service account request
-    _authorize_internal_request(request)
+    # Authorize internal service account request and enforce patient scope
+    await _authorize_internal_request(request, target_mobile=mobile)
 
     db_user = await crud.validate_and_use_access_code(db, code=code, mobile=mobile)
     if not db_user:
@@ -930,7 +728,7 @@ async def get_user_by_phone_number(
     db: Session = Depends(get_db),
 ):
     """Integration endpoint for LIMS to fetch PHR user details by mobile number."""
-    _authorize_internal_request(request, target_mobile=phone_number)
+    await _authorize_internal_request(request, target_mobile=phone_number)
 
     db_user = await crud.get_user_by_phone(db, phone_number=phone_number)
     if not db_user:
@@ -1229,7 +1027,9 @@ async def list_profiles(current_user: models.PhrUser = Depends(get_current_user)
                 if name and name_lower not in existing_names and name_lower not in seen_names_in_lims:
                     seen_names_in_lims.add(name_lower)
                     # Create new profile
-                    relationship = report.get("relationship", "other")
+                    relationship = (report.get("relationship") or "other").strip().lower()
+                    if relationship not in schemas.ALLOWED_RELATIONSHIPS:
+                        relationship = "other"
                     # If LIMS says relationship is "self" but we already have a primary, change it to "other"
                     if relationship == "self":
                         relationship = "other"
@@ -1951,7 +1751,8 @@ async def download_record_file(
             try:
                 from weasyprint import HTML
 
-                pdf_bytes = await asyncio.to_thread(lambda: HTML(string=html_content).write_pdf())
+                async with _pdf_semaphore:
+                    pdf_bytes = await asyncio.to_thread(lambda: HTML(string=html_content).write_pdf())
                 pdf_filename = _build_phr_record_filename(
                     record_type=context.get("record_type"),
                     title=context.get("title"),
@@ -2063,37 +1864,48 @@ async def download_report(
 
 async def _run_ocr_job(record_id: int) -> None:
     async with SessionLocal() as bg_db:
-        res = await bg_db.execute(
-            select(models.UploadedRecord)
-            .options(selectinload(models.UploadedRecord.ocr_result), selectinload(models.UploadedRecord.analytes))
-            .where(models.UploadedRecord.id == record_id)
-        )
-        rec = res.scalars().first()
-        if not rec:
-            return
-        file_bytes = await asyncio.to_thread(record_storage.read_upload, rec.file_path)
-        artifacts = await asyncio.to_thread(
-            build_ocr_artifacts,
-            file_path=rec.file_path,
-            mime_type=rec.mime_type,
-            filename=rec.file_name,
-            title=rec.title,
-            declared_record_type=rec.record_type,
-            file_bytes=file_bytes,
-        )
-        await crud.complete_ocr_extraction(
-            bg_db,
-            rec,
-            extracted_record_type=artifacts["extracted_record_type"],
-            extracted_title=artifacts["extracted_title"],
-            extracted_issued_date=artifacts["extracted_issued_date"],
-            extracted_source_facility=rec.source_facility or artifacts["extracted_source_facility"],
-            extracted_source_doctor=rec.source_doctor or artifacts["extracted_source_doctor"],
-            extracted_tags=artifacts["extracted_tags"],
-            confidence=artifacts["confidence"],
-            raw_text=artifacts["raw_text"],
-            analytes=artifacts.get("analytes", []),
-        )
+        rec = None
+        try:
+            res = await bg_db.execute(
+                select(models.UploadedRecord)
+                .options(selectinload(models.UploadedRecord.ocr_result), selectinload(models.UploadedRecord.analytes))
+                .where(models.UploadedRecord.id == record_id)
+            )
+            rec = res.scalars().first()
+            if not rec:
+                return
+            file_bytes = await asyncio.to_thread(record_storage.read_upload, rec.file_path)
+            artifacts = await asyncio.to_thread(
+                build_ocr_artifacts,
+                file_path=rec.file_path,
+                mime_type=rec.mime_type,
+                filename=rec.file_name,
+                title=rec.title,
+                declared_record_type=rec.record_type,
+                file_bytes=file_bytes,
+            )
+            await crud.complete_ocr_extraction(
+                bg_db,
+                rec,
+                extracted_record_type=artifacts["extracted_record_type"],
+                extracted_title=artifacts["extracted_title"],
+                extracted_issued_date=artifacts["extracted_issued_date"],
+                extracted_source_facility=rec.source_facility or artifacts["extracted_source_facility"],
+                extracted_source_doctor=rec.source_doctor or artifacts["extracted_source_doctor"],
+                extracted_tags=artifacts["extracted_tags"],
+                confidence=artifacts["confidence"],
+                raw_text=artifacts["raw_text"],
+                analytes=artifacts.get("analytes", []),
+            )
+        except Exception as exc:
+            logger.exception("Background OCR job failed for record_id=%s: %s", record_id, exc)
+            try:
+                if rec is not None and rec.ocr_result is not None:
+                    rec.ocr_result.status = "failed"
+                    rec.ocr_result.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    await bg_db.commit()
+            except Exception as inner_exc:
+                logger.warning("Failed to mark OCR status=failed for record_id=%s: %s", record_id, inner_exc)
 
 
 @app.post("/api/v1/ocr/extract/{record_id}")
@@ -2120,7 +1932,9 @@ async def extract_ocr(
     await crud.mark_ocr_processing(db, record)
 
     if async_mode:
-        asyncio.create_task(_run_ocr_job(record.id))
+        task = asyncio.create_task(_run_ocr_job(record.id))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
         return _to_ocr_response(record)
 
     file_bytes = await asyncio.to_thread(record_storage.read_upload, record.file_path)
@@ -2701,6 +2515,82 @@ async def revoke_share_link(
         )
     
     return {"status": "ok"}
+
+
+@app.put("/api/v1/records/{record_id}")
+async def update_uploaded_record(
+    record_id: int,
+    request: Request,
+    current_user: models.PhrUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update metadata for an uploaded record (title, description, record_type, issued_date, source_facility, source_doctor)."""
+    normalized_record_id = _normalize_uploaded_record_id(record_id)
+    record = await crud.get_uploaded_record_if_accessible(db, normalized_record_id, current_user)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_error_payload(request, "RECORD_NOT_FOUND", "Record not found or not accessible"),
+        )
+
+    can_edit = await crud.can_edit_profile(db, record.profile, current_user)
+    if not can_edit:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_error_payload(request, "UPDATE_FORBIDDEN", "You are not allowed to update this record"),
+        )
+
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_error_payload(request, "INVALID_PAYLOAD", "Request body must be a JSON object"),
+        )
+
+    if "title" in payload and payload["title"] is not None:
+        title = str(payload["title"]).strip()
+        if not title:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_error_payload(request, "INVALID_TITLE", "Title cannot be empty"),
+            )
+        record.title = title[:255]
+    if "description" in payload or "notes" in payload:
+        val = payload.get("description") if "description" in payload else payload.get("notes")
+        record.description = str(val).strip() if val is not None else None
+    if "record_type" in payload and payload["record_type"]:
+        record.record_type = str(payload["record_type"]).strip()[:50]
+    if "source_facility" in payload:
+        record.source_facility = str(payload["source_facility"]).strip()[:255] if payload["source_facility"] else None
+    if "source_doctor" in payload:
+        record.source_doctor = str(payload["source_doctor"]).strip()[:255] if payload["source_doctor"] else None
+    if "issued_date" in payload or "record_date" in payload:
+        raw_date = payload.get("issued_date") if "issued_date" in payload else payload.get("record_date")
+        if raw_date in (None, ""):
+            record.issued_date = None
+        else:
+            try:
+                record.issued_date = date.fromisoformat(str(raw_date)[:10])
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=_error_payload(request, "INVALID_DATE", "issued_date must be YYYY-MM-DD"),
+                )
+
+    record.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await db.commit()
+    await db.refresh(record)
+    return {
+        "id": record.id,
+        "profile_id": record.profile_id,
+        "record_type": record.record_type,
+        "title": record.title,
+        "description": record.description,
+        "issued_date": record.issued_date.isoformat() if record.issued_date else None,
+        "source_facility": record.source_facility,
+        "source_doctor": record.source_doctor,
+        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+    }
 
 
 @app.delete("/api/v1/records/{record_id}", status_code=status.HTTP_204_NO_CONTENT)

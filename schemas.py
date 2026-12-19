@@ -311,7 +311,17 @@ class ProfileSummary(BaseModel):
     blood_group: Optional[str] = None
 
 
-ALLOWED_RELATIONSHIPS = {"self", "spouse", "child", "parent", "sibling", "other", "caregiver"}
+ALLOWED_RELATIONSHIPS = {
+    "self",
+    "spouse",
+    "child",
+    "father",
+    "mother",
+    "parent",
+    "sibling",
+    "other",
+    "caregiver",
+}
 
 
 class ProfileCreateRequest(BaseModel):

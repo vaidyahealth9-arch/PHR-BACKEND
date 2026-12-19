@@ -39,8 +39,9 @@ def send_sms_otp(phone_number: str, otp: str) -> bool:
             req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
             with urllib.request.urlopen(req, timeout=10) as resp:
                 result = json.loads(resp.read().decode())
-                logger.info(f"[FAST2SMS GATEWAY] Dispatched OTP to {masked_phone}: status={result.get('return')}")
-                return True
+                is_ok = bool(result.get("return"))
+                logger.info(f"[FAST2SMS GATEWAY] Dispatched OTP to {masked_phone}: status={is_ok}")
+                return is_ok
         except Exception as e:
             logger.error(f"[FAST2SMS GATEWAY ERROR] Failed to send SMS to {masked_phone}: {e}")
 
