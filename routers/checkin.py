@@ -147,12 +147,18 @@ async def submit_walkin_checkin(
     if gender not in {"male", "female", "other", "unknown"}:
         gender = "unknown"
 
+    if dob is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "DOB_REQUIRED", "message": "Date of birth is required"},
+        )
+
     lims_payload = {
         "organizationId": payload.organization_id,
         "firstName": first_name,
         "lastName": last_name,
         "gender": gender,
-        "dateOfBirth": dob.isoformat() if dob else None,
+        "dateOfBirth": dob.isoformat(),
         "ageYears": age_years,
         "mobile": current_user.contact_phone,
         "relationship": relationship,
